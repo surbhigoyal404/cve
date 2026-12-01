@@ -1,0 +1,28 @@
+Yes to your recommendation, plus root-cause work:
+1. BOUND (merge now, fail-closed): give the indirect-call scan a time and memory bound. Hitting it = SOURCE_CG_INDIRECT_SCAN_CAP = unknown. A capped or partial scan never counts as "none_found" or "not reachable". Tests first: a bound hit gives unknown, never a closure. Then regenerate CASE-2; it stays "pending, not golden" until I review it.
+2. ROOT CAUSE (separate task, KB-49): the scan explodes because no build defines were found, so every #if stays open. Get curl's real build configuration from the frozen build data (curl_config.h, the configure options in log.do_configure / log.do_compile, or compile_commands.json if present) and feed those defines to the scan. Also profile indirect_calls.analyze (time per file, memory growth) and report the top hotspots. Report CASE-2's runtime with the real defines.
+3. The uncapped result (compiled no, reachable none_found) moves towards Not affected: it stays GATED. Show me its evidence before any merge, as for the other closures.
+4. Clarify two things from your report:
+   a. The CASE-4 static rerun with AI and the real env file, "written directly into the corpus": was that on the re-point branch (unmerged) or on main? Golden changes need my review first. AI is not wired into decisions until the Phase 4 gate passes; confirm every AI claim in that golden was checked by the claim checker and only pushes towards Affected, and that the run used a fresh cache nonce.
+   b. BaselineWriteTest is red "as before", but it is not in the agreed known-red set (only ARTIFACT_MISSING / SHIPPED_AUTHORITY_MISSING). Fix it, or explain the exact cause; do not treat it as known-red.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+   Yes. Point the build root at the frozen <PLAN_B> copy, then regenerate. Conditions:
+1. Verify the frozen copy against its sha256 index before use.
+2. PROVE it's hermetic: run the full test command and the golden regeneration inside a bubblewrap sandbox where /nfs is NOT mounted (the same bwrap used for CVEHound). Any test that still tries to read live NFS must fail; list and fix every one.
+3. Add a permanent test: no protected test or golden may read a path under /nfs.
+4. Regenerated goldens stay on the re-point branch, unmerged, with the table case | before -> after | why. I review it before merging.
