@@ -1,0 +1,1247 @@
+# 65 - The drops plan, written for an AI that follows instructions literally
+
+Status: **the plan to execute**, 2026-12-04. It replaces the order of docs 61-64. Those docs are background only.
+This file is complete: you do not need any other plan file to do the work.
+
+Pilot: card `<CARD>`, product `<PRODUCT>`, release `<REL>`, plan `<PLAN>`. The real values are in the knowledge base
+(`~/.copilot/knowledge/systems.md`). Write placeholders, never real hostnames, URLs, credentials, card or team names,
+into any committed file.
+
+**Contents**
+
+- PART 0 - How to use this document
+- PART 1 - What the pipeline is and what we are changing
+- PART 2 - Golden rules (with examples)
+- PART 3 - Words you must know
+- PART 4 - Paths, environment, commands
+- PART 5 - Roles and how agents work together
+- PART 6 - Testing and run policy
+- PART 7 - Drop 1 design
+- PART 8 - Drop 1 tasks (step by step, with code)
+- PART 9 - Drop 1 schedule and the full-run loop
+- PART 10 - Notes on the 13 test cases
+- PART 11 - Drop 2 tasks
+- PART 12 - Drop 3 tasks
+- PART 13 - Troubleshooting (if X happens, do Y)
+- PART 14 - Checklists
+
+---
+
+# PART 0 - HOW TO USE THIS DOCUMENT
+
+1. Read PART 0 to PART 7 completely before you touch any file. Do not skip.
+2. Then read only your own task in PART 8 (or 11, 12), plus PART 13 and PART 14.
+3. Do the steps **in order**. Do not merge steps. Do not "improve" a step.
+4. When a step says "find the file with grep", run the grep command and use the real path it prints.
+5. When a step says "STOP", stop and write your hand-off note (PART 5.6).
+6. When something is not covered here, do the **safer** thing (the one that gives Under Investigation instead of a
+   closure), write it in `PARKED.md`, and continue with the next step.
+7. Never guess a fact. If you cannot read a fact from a file, write `unknown`.
+
+---
+
+# PART 1 - WHAT THE PIPELINE IS AND WHAT WE ARE CHANGING
+
+## 1.1 The pipeline today
+
+The repository (`<REPO>`) is a CVE triage pipeline. For one CVE and one product release it decides whether the card is
+affected. It has 7 nodes. They run in this order for each CVE:
+
+| Node | Folder | Job |
+|---|---|---|
+| 00 intake | `00_intake/` | reads advisory data (CVE5, NVD, OSV, KEV) into `intake.json` and `advisory_snapshot.json` |
+| 01 registry | `01_product_registry/` | product/release/plan facts: which plan, which images, where the files are |
+| 02 prefilter | `02_prefilter/` | is the component shipped? which version? is it fixed by version? -> `prefilter.json`; may close early |
+| 03 static | `03_static_analysis/` | deeper analysis of shipped binaries and source -> `static.json` |
+| 04 dynamic | `04_dynamic_analysis/` | runtime checks; today always dry-run -> `dynamic.json` |
+| 05 decision | `05_final_decision/` | policy engine; final status per card -> `decision.json` |
+| 06 report | `06_action_report/` | report, actions, VEX drafts |
+
+A worker process (`pipeline_ui.py --worker <folder>`) runs the nodes. Run tools in `<RUN_TOOLS>` start runs
+(`ctmrrun.py` for one case, `batch.sh`/`batch10.sh` for several).
+
+## 1.2 What went wrong
+
+- Node 03 spends minutes per CVE building Joern call graphs and checking nine completeness checks (C1-C9). They never
+  all passed, so they never produced a verdict, and they caused timeouts (the K4 case timed out after 1200 s).
+- Several deterministic checks have bugs. Two of them can give a wrong-direction answer:
+  - **K4:** a path with zero real evidence gave "Affected".
+  - **K1:** vulnerable function names were taken from the **fixed** code, so they did not exist in the shipped code.
+- The decision engine (Node 05) is big: 48 blocker rows, 50 open-item types. That makes errors hard to find.
+
+## 1.3 What we are changing (Drop 1)
+
+- Node 03 **stops calling** the graph stages. Their code stays in the repo.
+- Node 03 gets a new **assessor** stage: an AI that follows Gian's method (adapted to RLS) and writes one
+  `finding.json` per CVE target.
+- Node 05 keeps its engine. For cases the engine leaves "Under Investigation", the AI result goes through a strict
+  **acceptance gate**. Two small safety bugs are fixed.
+- Small helper scripts give the AI reliable facts: real build options, kernel config, debug-info functions, who links
+  a library, and product facts.
+- Everything else is **on hold** (Drops 2 and 3).
+
+Gian's method in one sentence: for each CVE, prove whether the vulnerable code is present, fixed and built, then list
+who can reach it (Step 1) and write the attack sequence as pseudocode (Step 2), and only say "Not Affected" with high
+confidence.
+
+---
+
+# PART 2 - GOLDEN RULES (WITH EXAMPLES)
+
+| # | Rule | Example of breaking it (never do this) |
+|---|---|---|
+| 1 | Unknown is never safe. | "No debug info, so the function is not compiled -> Not Affected." Wrong: no debug info = unknown. |
+| 2 | AI never closes on its own words. Only the acceptance gate (PART 7.4) can turn an AI "Not Affected" into a final answer. | Writing the AI's status straight into `decision.json`. |
+| 3 | Medium confidence = Affected, never Not Affected. | "Probably not reachable, medium confidence -> Not Affected." |
+| 4 | Two different kinds of evidence for every Not Affected or Fixed. | Closing with only "the image package list does not contain it" (one kind). |
+| 5 | Facts about a binary count only if the build-id matches the shipped file. | Using debug info from a rebuilt or different binary. |
+| 6 | Exact shipped source only (`-src` RPM, or the manifest revision + recipe patches). | Reading upstream `master` to decide if a fix is present. |
+| 7 | No push. Nothing live changed. Nothing published. Jira dry-run. | `git push`, creating a Jira issue, restarting a service. |
+| 8 | Never edit a file listed in `scripts/v2_tests.sha256`. | Editing a frozen test to make it pass. |
+| 9 | Never write credentials into a file or log. Read them only from `.env`. | Printing an API key in a log line. |
+| 10 | No host access except the read-only paths already used. Never disable SSH host-key checking. | `ssh -o StrictHostKeyChecking=no build-node ...` |
+| 11 | No feature flags, on/off switches or shadow output files. | `if USE_NEW_PATH:` around new code. |
+| 12 | `decision.json` keeps its current format; new outputs are new files. | Renaming fields in `decision.json`. |
+| 13 | K6, K10 and K12 must stay Not Affected unless an audit proves them wrong. | A change that turns K12 into Affected without an explanation. |
+| 14 | Edit only the files your task owns. | Fixing a "small thing" in another node while doing your task. |
+| 15 | Never close because something is "unlikely" or "hard to time". | "Race window is tiny -> Not Affected." Correct: Affected with a note. |
+| 16 | Never search for functions the fix **added**. | Searching rsync 3.2.7 for `recv_compressed_token_num` (added by the fix). |
+| 17 | A failed `git apply` proves nothing. | "Fix patch does not apply -> fix not present." |
+| 18 | "CONFIG_X is not set" alone is not proof; the file must be controlled by that symbol. | Closing a kernel CVE on one config line. |
+
+---
+
+# PART 3 - WORDS YOU MUST KNOW
+
+| Word | Meaning |
+|---|---|
+| CVE | a published vulnerability id, e.g. `CVE-2024-6197` |
+| advisory | the CVE's data: description, affected versions, fix commits (CVE5, NVD, OSV) |
+| component | the software package the CVE is about (curl, glibc, kernel) |
+| card / target | one hardware card's software image in one plan; decisions are made per target |
+| plan | one completed Yocto build of the release (`<PLAN>`) |
+| copy | one shipped file containing the component's code |
+| RPM | a package file in the deploy folder; `-dbg` has debug info, `-src` has the source |
+| ELF / binary | a compiled program or library |
+| build-id | a hash inside an ELF that ties it to its debug file and build |
+| DWARF / debug info | data in `-dbg` files: which source files and functions were compiled into a binary |
+| `DT_NEEDED` | the list of libraries an ELF loads at start |
+| dlopen | loading a library later by name; the name appears as a string in the program |
+| sstate | Yocto's shared build cache; many recipes in this plan were restored from it instead of being compiled |
+| `.siginfo` | a zstd-compressed JSON file next to each sstate archive; its `varvals` hold the real build variables |
+| build option | `--enable-x` / `--disable-x` / `--with-x` / `--without-x` / a `PACKAGECONFIG` item |
+| kernel config | the kernel `.config`: `CONFIG_X=y`, `=m`, or `# CONFIG_X is not set` |
+| owner (kernel) | the Makefile line (`obj-$(CONFIG_X) += file.o`) that decides if a kernel file is compiled |
+| fast path | answers decided by the existing deterministic code (Nodes 02/03 and the engine) |
+| assessor | the AI stage in Node 03 (Gian's method, RLS skill) |
+| auditor | a second AI that tries to break each proposed closure |
+| acceptance gate | the code in Node 05 that decides if an AI closure is accepted (PART 7.4) |
+| evidence kind | the type of a proof (PART 7.5); two different kinds are needed for a closure |
+| premise | a product fact (e.g. "sshd forwarding is off") with the file it was read from |
+| status | Not Affected, Fixed, Affected, Under Investigation |
+| VEX reason | why Not Affected: `component_not_present`, `vulnerable_code_not_present`, `vulnerable_code_not_in_execute_path`, `vulnerable_code_cannot_be_controlled_by_adversary` |
+| K cases | the 13 test CVEs: K1-K12, CASE-2, CASE-3 (PART 10) |
+| integrator | the one agent that merges and runs checks |
+| worker | an agent doing one task |
+
+---
+
+# PART 4 - PATHS, ENVIRONMENT, COMMANDS
+
+## 4.1 Placeholders
+
+| Placeholder | Meaning | How to find the real value |
+|---|---|---|
+| `<REPO>` | pipeline repository root | `systems.md` in the KB |
+| `<PY>` | the repo Python, `<REPO>/.venv/bin/python` | - |
+| `<PLAN_DIR>` | frozen read-only copy of the plan | registry yaml field `plan_dir` |
+| `<NFS_PLAN>` | the original plan folder on NFS (read-only) | KB `systems.md` |
+| `<SSTATE>` | the shared build cache directory for this release (read-only) | KB; the rsync search report used it |
+| `<RUN_TOOLS>` | folder with `ctmrrun.py`, `batch.sh`, `batch10.sh`, `node03only.py`, `table.py` | KB |
+| `<RPM_DIR>` | `<PLAN_DIR>/<CARD>/deploy/rpm/<arch>` | `ls <PLAN_DIR>/<CARD>/deploy/rpm/` |
+| `<COPIES_INDEX>` | the copies index `files.json` for this plan | registry yaml field for the copies index |
+| `<OUT>` | a **new empty** folder for each run | you create it: `<RUN_ROOT>/drop1-<date>-<n>` |
+
+## 4.2 Environment rules
+
+- Use `<PY>` for everything. Node 03 tests need `PYTHONPATH=.` inside `03_static_analysis`.
+- Runs happen inside the hermetic view (the run tools already use it). Do not run the pipeline outside it.
+- Heavy jobs go through the heavy-slot wrapper (the run tools already do). Max 3 heavy jobs on the host.
+- One batch per static cache at a time (D1.7 adds a lock).
+
+## 4.3 Commands you will use
+
+```bash
+# unit tests of one node (example: Node 05 without the engine)
+cd <REPO>/05_final_decision && <PY> -m pytest -q -p no:cacheprovider . --ignore=engine
+# engine tests
+cd <REPO>/05_final_decision/engine && PYTHONPATH=tests <PY> -m pytest -q tests
+# Node 03 tests for one file
+cd <REPO>/03_static_analysis && PYTHONPATH=. <PY> -m pytest -q -p no:cacheprovider <test_file.py>
+# one test by name
+<PY> -m pytest -q -p no:cacheprovider <test_file.py> -k <test_name>
+# frozen test check (must print OK for every line)
+cd <REPO> && sha256sum -c scripts/v2_tests.sha256
+# full test command (only at the end of a drop)
+cd <REPO> && scripts/run_tests.sh
+# one CVE end to end (always a new --out)
+<PY> <RUN_TOOLS>/ctmrrun.py <NAME> --cve <CVE> --out <OUT> --target <CARD> --component <comp> --plan <PLAN> --release <REL> --product <PRODUCT>
+# rerun only Node 03 from saved inputs
+<PY> <RUN_TOOLS>/node03only.py <saved case folder> <OUT>
+# find a file by distinctive text
+grep -rn "<text>" <REPO> --include=*.py | head
+```
+
+---
+
+# PART 5 - ROLES AND HOW AGENTS WORK TOGETHER
+
+## 5.1 Roles
+
+| Role | Count | Does | Never does |
+|---|---|---|---|
+| Integrator | 1 | creates the drop branch and worktrees, starts workers, merges, runs checks and full runs, writes status | writes a worker's feature code |
+| Worker | max 5 at once | one task, only its owned files, tests, hand-off note | edits other files, merges, pushes |
+| Assessor | AI inside the pipeline | one `finding.json` per target | edits source; changes anything |
+| Auditor | AI inside the pipeline (different prompt) | agree/disagree on closures; sample re-checks | writes code |
+
+## 5.2 Git workflow (exact commands, no push ever)
+
+```bash
+# integrator, once per drop
+cd <REPO> && git switch main && git switch -c drop1
+# integrator, for each worker task (separate folder so workers do not disturb each other)
+git worktree add ../wt-<TASK> -b wp/<TASK> drop1
+# worker works only inside ../wt-<TASK>; commits there
+git add <owned files> && git commit -m "<TASK>: <what>"
+# integrator merges when the hand-off note says done
+cd <REPO> && git switch drop1 && git merge --no-ff wp/<TASK> -m "merge <TASK>"
+# if the merge breaks tests: undo it
+git revert -m 1 HEAD
+# after a successful merge: remove the worktree and branch the same day
+git worktree remove ../wt-<TASK> && git branch -d wp/<TASK>
+```
+Commit messages end with the attribution lines your environment requires.
+
+## 5.3 Status board
+
+File `work/STATUS.md`, one line per task, updated by each worker:
+```
+D1.3 | worker-2 | running | started 10:05 | last test: 4 passed
+D1.4 | worker-3 | done    | handoff: work/handoff/D1.4.md
+```
+
+## 5.4 Logs every agent writes to
+
+| File | When | Format |
+|---|---|---|
+| `PARKED.md` | a problem you stop working on | `- <date> <task>: what / why / what would unblock` |
+| `DECISIONS.md` | any rule or behaviour change | `- <date> <task>: decision / reason / effect` |
+| `REQUESTS.md` | something only another team can give | `- <date>: what / why / who` |
+| `tests/golden/expected_changes/<case>-<task>.yaml` | any verdict change of a saved case | `case, before, after, reason, evidence` |
+
+## 5.5 The 3-attempt rule
+
+If the same test fails after 3 different fix attempts: stop, restore the last passing state of your files, write the
+problem in `PARKED.md`, hand off what works.
+
+## 5.6 Hand-off note (`work/handoff/<TASK>.md`)
+
+```
+# <TASK> hand-off
+## Files changed
+## Tests added (names)
+## Test results (counts: passed / failed / skipped)
+## One example that shows it works (command + short output)
+## Integration needed (exact hook the integrator must add, file + function)
+## Parked
+```
+
+---
+
+# PART 6 - TESTING AND RUN POLICY
+
+1. **While coding a task:** write the test first (it must fail), then the code, then run only that test file.
+2. **After each merge (integrator):** run only the unit tests of the merged task's files, plus
+   `sha256sum -c scripts/v2_tests.sha256`. Nothing else.
+3. **After all Drop 1 tasks are merged:** run the 13 K cases end to end (PART 9.2).
+4. **Then the full-run loop** (PART 9.3): full CVE run -> check -> fix one thing -> unit tests of that file only ->
+   full CVE run again -> ... until a full run is clean.
+5. **Only after a clean full run, once:** `scripts/run_tests.sh` and mutation testing of the decision code (PART 9.4).
+6. Never run mutation tests or the full test command after a small fix. Never run the full CVE list to test a unit change.
+7. A test you did not touch fails? Check `scripts/expected_failures.txt`. If it is listed, ignore it. If not, write it
+   in your hand-off note; do not "fix" it.
+
+---
+
+# PART 7 - DROP 1 DESIGN
+
+## 7.1 Flow per CVE after Drop 1
+
+```
+00 intake      as today (advisory cache refreshed before each run)
+01 registry    as today
+02 prefilter   as today (may close "not shipped" / "fixed by version")
+03 static      deterministic stages as today, WITHOUT graph stages
+               + NEW stage "assessor" -> finding.json
+04 dynamic     dry-run, as today
+05 decision    engine as today (+2 safety fixes) -> then the acceptance gate for targets the engine left open
+06 report      as today + summary files
+```
+
+## 7.2 On hold in Drop 1 (code stays, not called or not changed)
+
+Joern/graph stages (`joern`, `expand`, `explore`, graph-based consumer linking), C1-C9 completeness, script scans,
+Python image adapter, registrars, no-interfaces rows, graph validation, dynamic probes, the big Node 05 rule rework,
+version normaliser, fix proof, copies-per-component, claim checker, CVSS calculator, patch plans. Drops 2 and 3 bring
+them back where useful.
+
+## 7.3 What the assessor does for one target (the method)
+
+1. **Resolve:** read the advisory record; write down the vulnerable function, file, subsystem and attacker input
+   **from the advisory text**, and the fix commit(s).
+2. **Present?** Which shipped files contain the component? Use the prefilter result and `who_links()`.
+3. **Fixed?** Version past the fix according to two sources, or the fix's code is visible in the exact shipped source.
+4. **Built?** Use `build_options()`, `kernel_config()` and `debug_functions()` (PART 8, D1.4).
+5. **Step 1:** which services, CLI/management interfaces (NETCONF, REST, gNMI, SNMP, CLI), network paths or files can
+   reach the code. Use `premises/<CARD>.md`.
+6. **Step 2:** the attack sequence as short pseudocode (always), with the blocked step if any.
+7. **Decide:** status, VEX reason, confidence, short reason, evidence list.
+
+## 7.4 The acceptance gate (exact logic)
+
+```python
+def final_status(engine, finding, audit):
+    # 1. the engine's own closures and well-founded Affected stay
+    if engine.status in ("Not Affected", "Fixed"):
+        return engine.status, "engine"
+    if engine.status == "Affected" and engine.compiled is True:
+        return "Affected", "engine"
+    # 2. otherwise look at the assessor
+    if finding is None:
+        return "Under Investigation", "engine"
+    if finding.status in ("Not Affected", "Fixed"):
+        kinds = {e.kind for e in finding.evidence if e.kind in EVIDENCE_KINDS}
+        files_ok = all(file_exists_and_sha_matches(e.path, e.sha256) for e in finding.evidence)
+        if (finding.confidence == "high" and len(kinds) >= 2 and files_ok
+                and audit is not None and audit.verdict == "agree"):
+            return finding.status, "assessor"
+    # 3. not accepted as a closure
+    if finding.present == "yes" and finding.fixed == "no" and finding.built == "yes":
+        return "Affected", "assessor"
+    return "Under Investigation", "assessor"
+```
+
+## 7.5 Evidence kinds (the only allowed values)
+
+| Kind | What it is | Example |
+|---|---|---|
+| `package_lists` | image manifests / package lists / shipped list (all together = one kind) | "sudo not in any image package list" |
+| `rpm_files` | RPM file lists, modes, owners | "no file named xmlcatalog in any RPM" |
+| `debug_info` | functions/files in a `-dbg` file with matching build-id | "recv_zstd_token has no code in rsync's debug info" |
+| `build_options` | sstate `.siginfo` variables or compile logs | "--disable-zstd in rsync's configure options" |
+| `kernel_config` | kernel config from the kernel package (+ Makefile owner line) | "# CONFIG_TIPC is not set; net/Makefile: obj-$(CONFIG_TIPC) += tipc/" |
+| `source_code` | exact shipped source | "the fix's new bounds check is present in token.c line 512" |
+| `git_history` | commit ancestry / same patch-id backport | "fix commit is an ancestor of the shipped revision" |
+| `unit_or_config_file` | systemd units, daemon configs, `sshd_config` | "AllowTcpForwarding no in etc/ssh/sshd_config" |
+| `elf_links` | `DT_NEEDED`, imports, dlopen strings | "no program loads libssh2.so.1" |
+| `advisory_non_nvd` | CNA / OSV / distro / kernel CNA record | "CNA: fixed in 8.9.0" |
+| `nvd` | NVD record; **Yocto version-based status also counts as `nvd`** | "NVD range < 8.9.0" |
+
+The AI's reasoning text is never evidence. Each evidence item must point to a real file with its sha256.
+
+## 7.6 Threat scope (default; file `premises/scope.yaml`)
+
+```yaml
+in_scope:
+  - network peers on every interface
+  - every authenticated role, including administrators
+  - the diagnostic shell
+  - SSH port forwarding, unless the shipped sshd_config proves it is disabled
+  - normal background operation (a crash/hang in normal operation counts as Affected)
+out_of_scope:
+  - physical tampering
+  - crafted boot media
+note: "Default chosen without an owner decision; it can only make results less safe-looking, never more."
+```
+
+## 7.7 `finding.json` (exact format)
+
+```json
+{
+  "id": "CVE-0000-0000",
+  "card": "<CARD>", "plan": "<PLAN>",
+  "component": "rsync", "version": "3.2.7",
+  "advisory": {"function": "", "file": "", "subsystem": "", "attacker_input": "", "fix_commits": []},
+  "present": "yes|no|unknown",
+  "fixed": "yes|no|unknown",
+  "built": "yes|no|unknown",
+  "copies": [{"path": "usr/bin/rsync", "build_id": "5c12fdab..."}],
+  "step1": "who/what can reach the code",
+  "step2": "short pseudocode of the attack, always present",
+  "input_class": "nbi|internal_bus|line_peer|pluggable|onboard_hw|internal|shell_tool|local_file|crypto_peer|null",
+  "status": "Not Affected|Fixed|Affected|Under Investigation",
+  "vex": "component_not_present|vulnerable_code_not_present|vulnerable_code_not_in_execute_path|vulnerable_code_cannot_be_controlled_by_adversary|null",
+  "confidence": "high|medium",
+  "decision": "2-4 sentences with the deciding reason",
+  "evidence": [{"kind": "build_options", "path": "release_facts/<PLAN>/sstate/rsync.configure.siginfo.json", "sha256": "...", "shows": "--disable-lz4 --disable-zstd"}],
+  "open_question": "only for Under Investigation: the one fact that would decide it",
+  "summary_comment": "under 150 ASCII characters, no | or backtick or newline"
+}
+```
+
+Auditor output `audit.json`:
+```json
+{"id": "CVE-0000-0000", "verdict": "agree|disagree", "reason": "one or two sentences", "checked_items": ["..."]}
+```
+
+---
+
+# PART 8 - DROP 1 TASKS (STEP BY STEP)
+
+## 8.0 Task table (who can run in parallel)
+
+| Task | Who | Owns (edit only these) | Can start |
+|---|---|---|---|
+| D1.1 | integrator | `03_static_analysis/static_cve_agent/pipeline.py`, the reachability part of `pack.py`/`completeness.py` | at once |
+| D1.2 | worker A | `03_static_analysis/assessor/skills/` (new folder) | at once |
+| D1.3 | worker B | `03_static_analysis/assessor/run.py`, `packet.py`, `cache.py`, `__init__.py` (new) | at once |
+| D1.4 | worker C | `release_facts/lookup.py` (new), `premises/` (new), `graph_builder/elf_import_index.py` (one bug only) | at once |
+| D1.5 | worker D | `05_final_decision/engine/policy_engine/engine.py`, `05_final_decision/decide.py`, `05_final_decision/adapter.py` | at once |
+| D1.6 | worker E | `eval/` (new folder) | at once |
+| D1.7 | first free worker | `<RUN_TOOLS>/ctmrrun.py`, `<RUN_TOOLS>/batch_full.sh` (new), `<RUN_TOOLS>/rerun_new_outbox.py` (new), UI start notes | when a worker is free |
+
+No two tasks own the same file. If you need a change in a file you do not own, write it under "Integration needed".
+
+---
+
+## D1.1 - Graph stages off, assessor hook (INTEGRATOR)
+
+**Purpose:** Node 03 stops building graphs, so no more timeouts, and later calls the assessor.
+
+**Step 1 - find the stage list.**
+```bash
+grep -n "joern\|expand\|explore\|patch_presence_ai\|policy_note" <REPO>/03_static_analysis/static_cve_agent/pipeline.py
+```
+You will see a list or sequence of stage names near lines 272-284, in this order:
+`extract, consumers, applications, classify, source, recipe_source, patch_presence_ai, joern, expand, explore, policy_note`.
+
+**Step 2 - write the test first** (`03_static_analysis/test_drop1_stages.py`):
+```python
+def test_graph_stages_not_in_run_list():
+    from static_cve_agent import pipeline
+    names = pipeline.stage_names()          # if no such function exists, read the list the same way the pipeline does
+    for gone in ("joern", "expand", "explore", "patch_presence_ai"):
+        assert gone not in names
+    for kept in ("extract", "consumers", "applications", "classify", "source", "recipe_source", "policy_note"):
+        assert kept in names
+```
+If the pipeline has no `stage_names()`, add a tiny function that returns the list the pipeline uses, and use the same
+list in the pipeline (one source of truth). Run the test: it must fail.
+
+**Step 3 - change the list.** Remove `patch_presence_ai`, `joern`, `expand`, `explore`. If a stage called
+`consumer_link` exists and uses Joern graphs, remove it too. Do not delete any module, function or test file.
+
+**Step 4 - check reachability output.** Run one saved case through Node 03 only:
+```bash
+<PY> <RUN_TOOLS>/node03only.py <saved K12 folder> <OUT>
+grep -o '"REACHABILITY_COVERAGE_INCOMPLETE"' <OUT>/*/static.json | head -1
+```
+Expected: the code is present, because C1 becomes "unknown" when Joern did not run. If it is **not** present, add it
+where `pack.py` builds reachability: status `unknown`, reason `REACHABILITY_COVERAGE_INCOMPLETE`, detail
+`graph_stage_not_run`. This code already exists in the policy and blocks only the graph-based R4 closure.
+
+**Step 5 - golden tests.** Run the Node 03 tests. Golden tests that expected graph output will fail. For each one,
+write `tests/golden/expected_changes/<case>-D1.1.yaml` ("graph stages no longer on the run path") and update the
+golden value. Do not touch files listed in `scripts/v2_tests.sha256`; if one of those fails, STOP and write it in
+`PARKED.md`.
+
+**Step 6 - after D1.3 is merged: add the assessor stage.** Append `assessor` as the last stage before
+`policy_note`. The stage function:
+```python
+def stage_assessor(work):
+    from assessor.run import assess_target
+    for target in work.targets:
+        if target.closed_by_prefilter:      # Node 02 already closed it: skip
+            continue
+        finding = assess_target(target, work)   # returns a dict in the finding.json format
+        work.write_json(target, "finding.json", finding)
+```
+Use the real names of `work`/`target` objects from the pipeline (read how other stages write `static.json`).
+
+**Done when:** the stage test passes; one K case runs end to end without Joern and (after step 6) writes `finding.json`.
+
+---
+
+## D1.2 - The RLS skill and the auditor prompt (worker A)
+
+**Purpose:** the instructions the assessor AI and the auditor AI follow.
+
+**Step 1 - find Gian's skill.** Look in the local library path from the KB for `skills/investigate-cve.md` and the
+policy file. If you find them, read them fully. If not, use the text below as the base (it already contains his method).
+
+**Step 2 - create `03_static_analysis/assessor/skills/investigate-cve-rls.md` with this content** (adapt wording only
+where Gian's file is more precise; keep every rule):
+
+```markdown
+# Investigate one CVE for one RLS target
+
+You assess ONE CVE for ONE target (card, plan, build). You write ONE JSON object in the finding.json format.
+You never modify files. You never run commands that change anything. Use timeouts on slow commands.
+Restrict git history searches to the relevant paths; never search the whole history.
+
+## Truth rules
+- Automation output is a hypothesis. Re-check every fact you use against the files listed in the packet.
+- Never guess. If a fact cannot be read from a file, it is unknown.
+- Never copy facts or verdicts from other products (WaveServer or others).
+- Cite every fact as evidence: kind, file path, sha256, what it shows. Allowed kinds:
+  package_lists, rpm_files, debug_info, build_options, kernel_config, source_code, git_history,
+  unit_or_config_file, elf_links, advisory_non_nvd, nvd. (Yocto version status counts as nvd.)
+
+## Step A - resolve the advisory
+- Record the vulnerable function, file, subsystem and attacker input FROM THE ADVISORY TEXT.
+- Record the fix commit(s). Functions that the fix ADDS do not exist in the vulnerable code; never search for them.
+- If the advisory names helper functions that do not exist in the shipped source, find the function that the fix
+  changes, as it is named in the code BEFORE the fix.
+- No advisory data -> status Under Investigation, open_question "no advisory data".
+
+## Step B - is it present?
+- Use the packet's copies list and who_links(). A component is present if any shipped file contains its code.
+- Present = no in every shipped artifact (with two kinds of evidence) -> Not Affected, component_not_present.
+
+## Step C - is it fixed?
+- Fixed by version only if two sources agree the shipped version is past the fix (one may be nvd, the other must not).
+- Fixed by backport only if the fix's code is visible in the EXACT shipped source (-src RPM or manifest revision),
+  or the fix commit (or a commit with the same git patch-id) is in the shipped history and not reverted later.
+- A failed git apply proves nothing. A matching commit subject alone proves nothing.
+- Fixed -> status Fixed (vex null).
+
+## Step D - is the vulnerable code built?
+- Userspace: build_options(recipe) shows the needed feature disabled AND debug_functions(binary) shows the vulnerable
+  function has no code and is not inlined, for EVERY copy -> Not Affected, vulnerable_code_not_present.
+- Kernel: kernel_config(symbol) shows the symbol not set AND the Makefile line that compiles the vulnerable file uses
+  exactly that symbol (quote the line) -> Not Affected, vulnerable_code_not_present. Headers under include/ are never
+  closed this way. Use the most specific symbol.
+- No debug info, unknown option, or unknown config -> built = unknown.
+
+## Step E - Step 1: who can reach the code
+- List the programs that contain or load the code (who_links), the services that run them (premises file),
+  and the interfaces that feed them: NETCONF, REST, gNMI, SNMP, CLI, internal bus, line-side peers, files.
+- Threat scope (scope.yaml): network peers on every interface; every authenticated role incl. admins; the diagnostic
+  shell; SSH forwarding unless sshd_config proves it off. Out of scope: physical tampering, crafted boot media.
+
+## Step F - Step 2: attack sequence
+- Always write short pseudocode: what the attacker sends/does, which code runs, where it fails.
+- Mark each step reachable / blocked / unknown. A blocked step must name the exact reason and its evidence.
+- Races, use-after-free, stale pointers: check who can free/change the object, in which context, and whether an
+  in-scope actor can hit the window. "Hard to time" is not blocked: it is Affected.
+- Follow the consequence past the first state change.
+- A crash or hang that normal operation can trigger in present, unfixed, built code is Affected.
+
+## Step G - decide
+- Not Affected only with HIGH confidence and at least two evidence items of different kinds.
+- Medium confidence -> Affected.
+- Present + not fixed + built + any supported path -> Affected.
+- Built unknown or present unknown -> Under Investigation with ONE open question.
+- VEX reasons:
+  - component_not_present: no copy shipped.
+  - vulnerable_code_not_present: code not built, code never in this tree, code for another OS/arch.
+  - vulnerable_code_not_in_execute_path: built, but no shipped program loads or calls it (evidence: elf_links + one more kind).
+  - vulnerable_code_cannot_be_controlled_by_adversary: a needed input/timing is unavailable to every in-scope actor (name it, with evidence).
+- Input class: one of nbi, internal_bus, line_peer, pluggable, onboard_hw, internal, shell_tool, local_file, crypto_peer.
+
+## Reasoning traps (never do these)
+- Package in a scanner list -> Affected. (Still check presence, build and path.)
+- Scanner "Ignored/Patched" -> closed. (May be stale or a different copy.)
+- No call chain found -> unreachable.
+- Config symbol absent -> code absent (without the Makefile owner line).
+- Fix subject matches -> fixed.
+- Loopback bind -> safe (SSH forwarding can reach it).
+- Runs as root -> high privilege needed (the attacker's needed privilege is what counts).
+- "Hard to time" -> Not Affected.
+
+## Output
+Return ONLY the JSON object in the finding.json format. No other text.
+```
+
+**Step 3 - create `skills/auditor.md`:**
+```markdown
+# Audit one proposed closure
+
+You receive a finding.json that says Not Affected or Fixed, and the same packet the assessor had.
+Your job is to BREAK the closure. Check, in this order:
+1. Does every evidence file exist, and does what it "shows" really appear in the file?
+2. Are there at least two DIFFERENT evidence kinds, and do they really prove the VEX reason?
+3. Missed copy: is the component in another shipped file (static copy, another package, the initramfs)?
+4. Missed caller or interface: can any service, CLI/management interface, network peer or file feed the code?
+5. Wrong product fact: is a premise unverified or contradicted by another file?
+6. Fixed: is the fix really in the exact shipped source, not only in a newer version or upstream?
+7. Confidence: is anything "probably", "likely", "should" in the reasoning? Then confidence is not high.
+Answer ONLY: {"id": "...", "verdict": "agree" or "disagree", "reason": "...", "checked_items": [...]}
+If you are unsure, answer "disagree".
+```
+
+**Step 4 - `skills/CHANGELOG.md`:** first line:
+`- 2026-12-04: ported from Gian's skill; RLS changes: targets, scope.yaml, premises file, finding.json output, evidence kinds, helper functions.`
+
+**Step 5 - test** (`03_static_analysis/assessor/test_skills.py`): the skill text contains every evidence kind of
+PART 7.5 and every field name of PART 7.7; the auditor text contains "disagree".
+
+**Done when:** the three files exist and the test passes.
+
+---
+
+## D1.3 - Assessor runner, packet and cache (worker B)
+
+**Purpose:** give each target to the AI, get `finding.json` back, run the auditor, never re-ask for unchanged inputs.
+
+**Step 1 - `assessor/packet.py`:**
+```python
+def build_packet(target, work) -> dict:
+    """Small JSON of POINTERS (paths + sha256), not big file contents."""
+    return {
+        "id": target.cve_id, "card": target.card, "plan": target.plan,
+        "component": target.component, "version": target.version,
+        "advisory_files": [path_sha(p) for p in work.advisory_paths(target)],   # intake/advisory snapshot
+        "prefilter_json": path_sha(work.path(target, "prefilter.json")),
+        "static_json": path_sha(work.path(target, "static.json")),
+        "copies": target.copies,                          # path + build_id for each shipped copy
+        "source": source_location(target),                # -src RPM path or repo + revision
+        "debug_files": debug_files_for(target.copies),    # -dbg paths with matching build-id
+        "premises": path_sha("premises/<CARD>.md"),
+        "scope": path_sha("premises/scope.yaml"),
+        "helpers": "release_facts/lookup.py: build_options, kernel_config, debug_functions, who_links",
+        "skill": path_sha("03_static_analysis/assessor/skills/investigate-cve-rls.md"),
+    }
+
+def path_sha(path) -> dict:
+    return {"path": path, "sha256": sha256_of_file(path)}
+```
+Use the real helper names from the pipeline for paths; keep the packet under 50 KB.
+
+**Step 2 - `assessor/cache.py`:**
+```python
+def cache_key(packet: dict, skill_text: str, auditor_text: str) -> str:
+    blob = json.dumps(packet, sort_keys=True) + skill_text + auditor_text
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+def get(key) -> dict | None: ...          # read assessor/cache/<key>.json if present
+def put(key, finding: dict, audit: dict | None) -> None: ...
+```
+
+**Step 3 - `assessor/run.py`:**
+```python
+def assess_target(target, work) -> dict:
+    packet = build_packet(target, work)
+    key = cache_key(packet, read(SKILL), read(AUDITOR))
+    hit = cache.get(key)
+    if hit:
+        return hit["finding"]
+    finding = ask_assessor(packet)                      # API mode or inbox mode
+    finding = validate_or_fallback(finding, packet)      # schema check; invalid -> Under Investigation
+    audit = None
+    if finding["status"] in ("Not Affected", "Fixed"):
+        audit = ask_auditor(packet, finding)
+    finding["audit"] = audit or {"verdict": "not_reviewed", "reason": ""}
+    cache.put(key, finding, audit)
+    return finding
+```
+- **API mode** (if `.env` has `ASSESSOR_API_KEY` and `ASSESSOR_MODEL`): send skill text + packet (and for the auditor:
+  auditor text + packet + finding); ask for JSON only; validate; one retry; time-box 10 minutes. Never print the key.
+- **Inbox mode** (no key): write `assessor/inbox/<id>.json` = `{"packet": ..., "skill": "<path>", "role": "assessor"}`;
+  if `assessor/outbox/<id>.json` exists and is valid, use it; otherwise return
+  `{"status": "Under Investigation", "open_question": "awaiting assessor", ...}`. The same for the auditor with
+  `role: "auditor"` and file names `<id>.audit.json`.
+- `validate_or_fallback`: check required fields and allowed values of PART 7.7; on failure return a finding with
+  status Under Investigation and open_question "assessor output invalid".
+
+**Step 4 - instructions for the Copilot sub-agents that fill the inbox** (write them to `assessor/INBOX_README.md`):
+```markdown
+You are an assessor sub-agent. Take ONE file from assessor/inbox/ that has no matching file in assessor/outbox/.
+If role == "assessor": follow the skill file named in it, using only the files in the packet (read-only).
+Write the finding JSON to assessor/outbox/<id>.json.
+If role == "auditor": follow skills/auditor.md and write assessor/outbox/<id>.audit.json.
+One file at a time. Max 10 minutes per file. Never edit any other file. Then take the next inbox file.
+```
+
+**Step 5 - tests** (`assessor/test_run.py`):
+- `test_cache_hit_returns_without_asking` (stub ask functions; second call does not call them);
+- `test_invalid_output_becomes_under_investigation`;
+- `test_inbox_mode_returns_awaiting_when_no_outbox`;
+- `test_inbox_mode_reads_outbox`;
+- `test_auditor_called_only_for_closures`.
+
+**Done when:** all five tests pass.
+
+---
+
+## D1.4 - Fact helpers and product facts (worker C)
+
+**Purpose:** reliable facts for the AI, each with the file and sha256 it came from.
+
+**Step 1 - `release_facts/lookup.py`** with these four functions. Each returns
+`{"value": ..., "evidence": [{"kind": ..., "path": ..., "sha256": ..., "shows": ...}]}` or `{"value": "unknown", "why": "..."}`.
+
+```python
+def build_options(recipe: str) -> dict:
+    """Real configure options of a recipe, from the sstate cache, bound to the shipped binary by build-id."""
+    # 1. shipped binaries of the recipe and their build-ids: read <COPIES_INDEX> (it lists ELF path + build_id + package)
+    # 2. sstate archives: use a saved index of <SSTATE> (list it ONCE with `find <SSTATE> -name 'sstate:*_package.tar.zst' > release_facts/<PLAN>/sstate_index.txt`)
+    #    archive names look like: sstate:<recipe>:<arch>-poky-linux:<PV>:<PR>:<arch>:<n>:<hash>_package.tar.zst
+    # 3. for each candidate archive of the recipe: list it (zstd -dc | tar -t), extract one packaged ELF
+    #    (paths start with "package/"), read its build-id; keep the archive whose build-id equals the shipped one
+    # 4. read "<archive>.siginfo" (zstd-compressed JSON). In "runtaskhashes", find the same recipe's do_configure and
+    #    do_compile entries (key format: check on rsync first, e.g. "rsync:do_compile"). If not there, follow one hop:
+    #    open the siginfo of the task hash you have, read its runtaskhashes again. Max 5 hops.
+    # 5. open the do_configure and do_compile ".siginfo" files (same <SSTATE>/<h0h1>/<h2h3>/ folder layout by hash)
+    # 6. return varvals: EXTRA_OECONF, PACKAGECONFIG, PACKAGECONFIG_CONFARGS, CFLAGS, TARGET_CFLAGS, CPPFLAGS,
+    #    TARGET_CPPFLAGS, EXTRA_OEMAKE, SRC_URI, SRCREV, PV; plus parsed {"enabled": [...], "disabled": [...]}
+    #    from --enable-x / --disable-x / --with-x / --without-x and PACKAGECONFIG items
+    # 7. save the decompressed siginfo JSON under release_facts/<PLAN>/sstate/<recipe>.<task>.json and cite that file
+    # Recipes compiled in this plan (not from cache): read <NFS_PLAN>/<CARD>/detailed_logs/*<recipe>*do_configure*
+    # (copy it into release_facts first) and parse the configure command line.
+    # Nothing found -> {"value": "unknown", "why": "no sstate archive with matching build-id"}
+
+def kernel_config(symbol: str) -> dict:
+    """CONFIG_X value from the kernel package."""
+    # 1. find the config file inside the kernel RPMs:
+    #    for r in <RPM_DIR>/kernel*.rpm; do rpm -qlp "$r" | grep -E '/boot/config'; done
+    #    (usually the kernel-dev RPM); extract it read-only into release_facts/<PLAN>/kernel/config
+    # 2. "CONFIG_X=y" -> "y", "=m" -> "m", "# CONFIG_X is not set" -> "n", absent -> "absent"
+    # 3. if no config is found in any RPM: use the plan's defconfig file and mark the result
+    #    "defconfig_not_resolved" (the assessor must treat it as weaker; never enough alone)
+    # Also extract /boot/System.map the same way (cite it when used)
+
+def debug_functions(binary_path: str) -> dict:
+    """Functions with code and inlined functions in a shipped binary, from its -dbg file with the same build-id."""
+    # reuse 03_static_analysis/source_analysis/dwarf_states.py if it already does this; otherwise:
+    # from elftools.elf.elffile import ELFFile
+    # for each CU: for each DIE:
+    #   DW_TAG_subprogram with DW_AT_low_pc or DW_AT_ranges -> "code"
+    #   DW_TAG_inlined_subroutine -> follow DW_AT_abstract_origin -> name -> "inlined"
+    # return {"functions": {name: "code"|"inlined"}, "cus": [CU names]}
+    # build-id of the debug file must equal the shipped binary's; otherwise {"value": "unknown"}
+
+def who_links(soname: str) -> dict:
+    """Shipped programs that load a library."""
+    # DT_NEEDED entries of every shipped ELF (reuse graph_builder/elf_import_index.py output if available)
+    # plus dlopen: ELFs whose read-only data contains the soname string
+    # plus Python/other modules that import a binding of it (simple text search in shipped .py files)
+```
+
+**Step 2 - fix the comment bug in `graph_builder/elf_import_index.py`.** Around line 307 a regex matches
+`LD_PRELOAD=` in the raw text of env/service files, including lines that start with `#`. Change it so lines whose first
+non-space character is `#` are skipped. Test: a fixture file with `# LD_PRELOAD=/x.so` gives no preload.
+
+**Step 3 - product facts `premises/<CARD>.md`.** Read the unpacked image (read-only) and write one line per fact:
+```
+- P-01 | sshd TCP forwarding: <value from AllowTcpForwarding, or "default (yes)"> | verified | etc/ssh/sshd_config | <sha256>
+- P-02 | service <name> enabled, runs as <user>, listens on <port/socket> | verified | lib/systemd/system/<unit> | <sha256>
+- P-03 | host firewall: <rules found / none> ; kernel netfilter: <CONFIG_NF_TABLES value> | verified | <files> | <sha256s>
+- P-04 | PANIC_ON_OOPS: <value> | verified | kernel config | <sha256>
+- P-05 | OOM handling: <daemon/config or none> | verified | <file> | <sha256>
+```
+Cover every enabled service (units with an enablement link) and every socket unit. If a value cannot be read, write
+`unverified` and why. Also write `premises/scope.yaml` with the content of PART 7.6.
+
+**Step 4 - tests** (`release_facts/test_lookup.py`), using small fixtures:
+- build_options on an rsync fixture: `disabled` contains `lz4`, `zstd`, `openssl`, `xxhash`; evidence has a path and sha256;
+- archive with a different build-id is not used;
+- kernel_config parses `=y`, `=m`, `is not set`, absent;
+- debug_functions finds a subprogram with code and an inlined function;
+- who_links finds a `DT_NEEDED` user and a dlopen string user.
+
+**Done when:** tests pass; on the real plan, `build_options("rsync")` returns the disabled options with a build-id
+match, and `kernel_config("CONFIG_TIPC")` returns a value with its file.
+
+---
+
+## D1.5 - Node 05: two safety fixes and the acceptance gate (worker D)
+
+**Purpose:** no wrong "Affected" from zero evidence, no Affected while "compiled" is unknown, and safe use of AI answers.
+
+**Step 1 - find the code.**
+```bash
+grep -n "_deterministic\|affected_conditional\|LLM output only\|def _exposure\|def _partial" <REPO>/05_final_decision/engine/policy_engine/engine.py
+grep -n "def _card_result\|def run" <REPO>/05_final_decision/decide.py
+```
+The review found: about line 586 `vulnerable = (vv is True or hunks == "missing") and not compiled_false`; about lines
+672-681 the chain/possible path calls `_deterministic([])`, adds a note "reachability rests on LLM output only" and
+then still goes to `_exposure`, which returns `affected_conditional`.
+
+**Step 2 - tests first** (`05_final_decision/test_drop1_safety.py`):
+1. `test_zero_source_chain_is_not_affected`: replay the saved batch1 K4 inputs (prefilter + static) through
+   `decide.run`; assert the card status is not "Affected".
+2. `test_no_llm_note_without_llm`: same run; the note "rests on LLM output only" is absent.
+3. `test_compiled_unknown_gives_ui`: a fixture with present = yes, fixed = no, compiled unknown, a reachable chain;
+   assert status Under Investigation (engine verdict presumed affected).
+4. `test_k6_k10_k12_unchanged`: the saved K6, K10, K12 inputs still give Not Affected.
+5. Gate tests (PART 7.4): accepted with high + 2 kinds + valid files + agree; rejected when any one is missing
+   (5 tests); engine closure is kept even if the finding says Affected.
+Each new test that calls `decide.run` needs a verdict-net entry: run once with `VERDICT_NET_UPDATE=1`.
+
+**Step 3 - fix 1 (zero-source path).** In the chain/possible branch: if `_deterministic(sources)` is False, return
+the partial result (presumed affected, shown as Under Investigation) instead of continuing to `_exposure`. Write the
+note "no deterministic reachability source" instead of the LLM note. Also: when the Yocto status is `Patched` and the
+fix check is unknown, set the vulnerable-version flag to unknown (None), not True.
+
+**Step 4 - fix 2 (Affected needs basis).** Before returning `affected` or `affected_conditional`, require
+`compiled is True` (from compiled evidence). If compiled is not True, return the partial result.
+
+**Step 5 - the gate.** In `decide.py`, after the engine result for each card (near `_card_result`):
+```python
+finding = read_json_if_exists(case_dir / "finding.json")
+audit = (finding or {}).get("audit")
+status, source = final_status(engine_card, finding, audit)    # PART 7.4, in a new small function in decide.py
+card["status"] = status                    # existing field, existing allowed values
+card["final_source"] = source              # new field (added, nothing renamed)
+card["gate"] = gate_details                # new field: which conditions passed/failed
+if source == "assessor" and status == "Not Affected":
+    card["vex_justification"] = finding["vex"]   # use the existing justification field name
+```
+`file_exists_and_sha_matches(path, sha)`: path must be inside `<REPO>`, `<PLAN_DIR>` or `release_facts/`; the
+file's sha256 must equal the cited one.
+
+**Step 6:** run the Node 05 and engine tests (commands in PART 4.3). Write `expected_changes` records for every
+saved case whose verdict changes (K4 batch1 at least).
+
+**Done when:** all new tests pass; existing Node 05/engine tests pass (or only known failures).
+
+---
+
+## D1.6 - CVE list, summary and wrong-answer detector (worker E)
+
+**Step 1 - `eval/list.py`:** read the plan's Yocto cve-check JSON (find it:
+`find <PLAN_DIR> -iname '*cve*' -name '*.json' | head`). Open it and look at its structure before parsing. The usual
+shape is `{"package": [{"name", "version", "issue": [{"id", "status", "detail", ...}]}]}`. Write
+`eval/cves_<PLAN>.csv`: `cve,component,version,cve_check_status,cve_check_detail`. If `inputs/blackduck/*.csv` exists,
+add its rows (columns: cve, component, version, blackduck_status), merged by cve + component.
+Default list for the full run: every CVE with status Unpatched, plus a sample of 20 Patched and 20 Ignored (to check
+that we agree).
+
+**Step 2 - `eval/summary.py <OUT>`:** read every `decision.json` and `finding.json`; print counts per status, per VEX
+reason, per `final_source`; median seconds per case; a table `cve | component | status | vex | source | summary_comment`;
+write `<OUT>/summary.md` and `<OUT>/summary.csv`.
+
+**Step 3 - `eval/check.py <OUT>`:** flag a case (write `<OUT>/check.md`) when:
+1. final Not Affected/Fixed from the assessor has fewer than 2 evidence kinds, a missing file, or a sha mismatch;
+2. Not Affected `vulnerable_code_not_present` while `debug_functions` of any copy shows the advisory's function with code;
+3. Fixed while the shipped version is inside the advisory's affected range and no `source_code` or `git_history`
+   evidence is cited;
+4. Not Affected `component_not_present` while `who_links` or the copies index lists a copy;
+5. our status differs from the cve-check status (list only, for the auditor);
+6. a K case breaks its note in PART 10;
+7. random sample: 10% (min 10) of accepted assessor closures and of engine closures; write them to
+   `assessor/inbox/` with `role: "recheck"`; a recheck that disagrees is a flag.
+Exit code 0 if nothing is flagged, 1 otherwise.
+
+**Tests:** fixtures for each flag rule (one flagged, one clean).
+**Done when:** the three scripts run on the latest batch folder.
+
+---
+
+## D1.7 - Run tooling (first free worker)
+
+**Step 1 - `ctmrrun.py`:** add to `run_manifest.json`: `launcher` (user + host-independent session id), git commit,
+`dirty` flag, registry sha256. Before starting, take a lock file next to the static cache; if it is held by another run,
+print the holder and exit with code 2.
+
+**Step 2 - `batch_full.sh <list.csv> <OUT>`:**
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+LIST="$1"; OUT="$2"; mkdir -p "$OUT"
+# 1. refresh the advisory cache first (workaround until the Node 00/02 order is fixed in Drop 2)
+<PY> <REPO>/00_intake/<refresh command>            # find the existing refresh entry point with grep
+# 2. pass 1: run every CVE (3 heavy slots, as batch.sh does)
+tail -n +2 "$LIST" | while IFS=, read -r cve comp ver rest; do
+  echo "$cve,$comp"; done | xargs -P 3 -I{} sh -c '<run one case with ctmrrun.py, name = cve-comp, --out '"$OUT"'>'
+# 3. if no API key: wait until the inbox is processed (or a time limit), then pass 2 reruns only cases with new outbox files
+<PY> <RUN_TOOLS>/rerun_new_outbox.py "$OUT"
+# 4. summary and checks
+<PY> <REPO>/eval/summary.py "$OUT"; <PY> <REPO>/eval/check.py "$OUT" || true
+```
+Adapt the run line to `ctmrrun.py`'s real arguments (PART 4.3). `<RUN_TOOLS>/rerun_new_outbox.py` (owned by D1.7) reruns Node 05
+only for cases whose outbox file is newer than their `decision.json` (Node 03 already wrote the packet; the cache makes
+the assessor return at once).
+
+**Step 3 - UI:** stop any results UI bound to a non-loopback address; write in the hand-off note the command to start
+it on `127.0.0.1` only.
+
+**Done when:** a 2-CVE dry run with `batch_full.sh` completes and both manifests show launcher, commit and registry sha.
+
+---
+
+# PART 9 - DROP 1 SCHEDULE AND THE FULL-RUN LOOP
+
+## 9.1 Build (about 2 hours)
+
+1. Integrator: `git switch -c drop1`; create worktrees for D1.2-D1.6; start 5 workers; do D1.1 steps 1-5 yourself.
+2. When a worker frees up, give it D1.7.
+3. Merge each finished task (PART 5.2). After each merge: that task's tests + the frozen check. Nothing else.
+4. After D1.3 is merged: D1.1 step 6 (assessor stage).
+5. Do not start the next step before all tasks are merged or parked.
+
+## 9.2 First end-to-end check: the 13 K cases (about 1 hour)
+
+1. `batch_full.sh` with a list of the 13 K cases into a new `<OUT>`.
+2. No API key: start up to 6 Copilot sub-agents on `assessor/inbox/` with `assessor/INBOX_README.md`. When the inbox is
+   empty, run `<RUN_TOOLS>/rerun_new_outbox.py <OUT>`.
+3. Run `eval/summary.py <OUT>` and `eval/check.py <OUT>`.
+4. **Must hold** before the full run:
+   - K6, K10 and K12 are Not Affected;
+   - `check.py` flags nothing (except "differs from cve-check", which is only a list);
+   - every assessor closure shows `final_source: assessor`, two evidence kinds and auditor `agree`.
+5. If something fails: go to 9.3 step 3 (fix one thing), then repeat 9.2.
+
+## 9.3 The full-run loop
+
+```
+1. FULL RUN: batch_full.sh eval/cves_<PLAN>.csv <new OUT>   (cache makes reruns fast)
+2. CHECK:    eval/summary.py <OUT>; eval/check.py <OUT>
+             if check.py exit code == 0 and the recheck sample all agree -> go to 9.4
+3. FIX ONE THING per flagged cause (table 9.5):
+             - change the smallest thing (one skill rule, one helper, one code line)
+             - run ONLY the unit tests of the changed file
+             - write an expected_changes record if a saved case changes
+             - for skill changes: one CHANGELOG line, a GENERAL rule (never a rule naming one CVE)
+4. go to 1
+```
+If the same case is still flagged after 3 fixes: set it to Under Investigation with the reason in `open_question`,
+write it in `PARKED.md`, and continue.
+
+**Assessor volume:** if the assessor queue is too big for today (inbox mode handles about 6 findings at a time),
+process it in severity order: KEV first, then critical, high, medium, low. Remaining cases stay Under Investigation with
+`open_question: "awaiting assessor"` and keep running in the background. The run still counts as complete.
+
+## 9.4 After a clean full run (once)
+
+1. `cd <REPO> && scripts/run_tests.sh` - only failures listed in `scripts/expected_failures.txt` are allowed.
+2. Mutation testing, once, time-limited to 30 minutes, decision code only:
+   ```bash
+   cd <REPO> && timeout 1800 mutmut run --paths-to-mutate 05_final_decision/decide.py,05_final_decision/engine/policy_engine/engine.py
+   mutmut results > work/mutation_drop1.txt
+   ```
+   (If the repo uses a different mutation tool, use the one in the KB; same files, same time limit.)
+   Surviving mutants in the acceptance gate: add a test that kills each one, then re-run only that test.
+3. Write `work/status_drop1.md` (template in PART 14.5).
+
+## 9.5 What to fix when `check.py` flags a case
+
+| Flag | Most likely cause | Where to fix |
+|---|---|---|
+| closure with < 2 evidence kinds | gate bug or assessor wrote one kind twice | `decide.py` gate (D1.5) or skill rule "two DIFFERENT kinds" |
+| cited file missing / sha mismatch | assessor cited a path that is not in the packet | skill rule "cite only files from the packet or helper results"; packet (D1.3) |
+| not_present but function has code in debug info | assessor used wrong function name (fix-added name) or skipped a copy | skill Step A/D; `debug_functions` coverage (D1.4) |
+| Fixed but version in range and no source evidence | assessor trusted a version string or scanner status | skill Step C |
+| component_not_present but a copy exists | copies list incomplete in packet | `packet.py` copies, `who_links` |
+| K6/K10/K12 changed | gate or engine change | D1.5; revert the last merge if needed |
+| recheck sample disagrees | assessor reasoning gap | skill rule; if two rechecks disagree on the same rule, tighten the rule |
+| many "awaiting assessor" | volume | more sub-agents (max 6) or severity order |
+| many "assessor output invalid" | output format drift | skill "Output" section; `validate_or_fallback` messages |
+| Node 03 slow | a heavy stage still runs | D1.1 stage list |
+
+## 9.6 Drop 1 is done when
+
+- One full run of the list completes; every CVE has a status.
+- `check.py` exits 0 and the recheck sample all agree.
+- K6, K10, K12 are Not Affected and cite their deciding facts.
+- No Not Affected / Fixed from the assessor without: high confidence, 2 evidence kinds, valid files, auditor agree.
+- `scripts/run_tests.sh` passes with only listed failures; mutation testing ran once.
+- `work/status_drop1.md` is written.
+
+---
+
+# PART 10 - NOTES ON THE 13 TEST CASES (checks, not answers)
+
+| Case | CVE / component | What the checks must show |
+|---|---|---|
+| K1 | rsync 3.2.7 compressed-token decoder | The advisory names `invalid_compressed_token`, `recv_compressed_token_num`, `recv_compressed_token_run`; these were **added by the fix** and do not exist in 3.2.7. `recv_compressed_token` (LZ4) and `recv_zstd_token` are not built: `--disable-lz4`, `--disable-zstd`, and both are absent from rsync's debug info. **Check whether the deflate decoder (`recv_deflated_token`, zlib) is also affected.** If yes: Affected (zlib is rsync's default compression). If only LZ4/zstd: Not Affected `vulnerable_code_not_present` with `build_options` + `debug_info`. |
+| K2 | net-snmp 5.9.4 (advisory: "through 5.8") | Version past the range, but only NVD gives the range. Fixed only with a second, non-NVD source; else Under Investigation. |
+| K3 | curl 8.23.0 | Past every affected range; Yocto says Patched. Fixed needs a second source besides NVD/Yocto-version. |
+| K4 | glibc 2.39+git, iconv ISO-2022-CN-EXT | Must not be Affected from zero evidence (D1.5). Check whether the ISO-2022-CN-EXT gconv module is shipped (`rpm_files`): if not, Not Affected `vulnerable_code_not_present`; else check the backport in the exact source. |
+| CASE-2 | curl Negotiate (empty credentials) | Is Negotiate/GSS-API built? `build_options` (curl PACKAGECONFIG/configure) + `debug_info`. Not built -> Not Affected. |
+| K6 | sudo | Not shipped. Must stay Not Affected `component_not_present`. |
+| K7 | kernel 6.1.188 vendor tree, IGMP | Kernel version strings carry `+git...`; check the fix in the kernel source at the registry commit. Fixed only with source/history evidence. |
+| K8 | kernel TIPC | `CONFIG_TIPC` from the kernel package + the Makefile line `obj-$(CONFIG_TIPC) += tipc/`. Off -> Not Affected. |
+| K9 | kernel RDS | Same with `CONFIG_RDS`. (An old run said "compiled: yes" - that was a bug.) |
+| K10 | openssh (needs musl + no PAM) | glibc build (TCLIBC=glibc, binaries link libc.so.6). Must stay Not Affected. |
+| K11 | glibc scanf `%mc` | Present, unfixed, built. Who calls scanf with `%mc` and a width > 1024? Unknown callers -> Affected. |
+| K12 | libxml2 xmlcatalog tool | The tool's sub-package is not shipped. Must stay Not Affected. |
+| CASE-3 | expat storeAtts | Present, built; programs that parse XML with expat; likely Affected with the exposing services listed. |
+
+---
+
+# PART 11 - DROP 2 TASKS (more answers, more correct)
+
+Start Drop 2 only after Drop 1 is done (PART 9.6). Same git workflow (branch `drop2` from `drop1`), same testing policy:
+unit tests per fix, then full-run loop, then once the full test command + mutation testing.
+
+| Task | Owns | Can run in parallel with |
+|---|---|---|
+| D2.1 | `02_prefilter/version_norm.py` (new) | all |
+| D2.2 | `02_prefilter/fix_proof.py` (new) | all |
+| D2.3 | `graph_builder/component_copies.py` (new), `graph_builder/copies_index.py` | all |
+| D2.4 | `release_facts/build_tables.py` (new) | all |
+| D2.5 | `03_static_analysis/cheap_lanes.py` (new) | after D2.4 |
+| D2.6 | `03_static_analysis/assessor/claims.py` (new) | all |
+| D2.7 | `03_static_analysis/vuln_functions.py` (new) | all |
+| D2.8 | `00_intake/*`, `pipeline_ui.py` (order only), registry yaml, shipped-scope and shipped-list modules | all |
+| D2.9 | `05_final_decision/decide.py`, `policy.yaml` | after D1.5 is merged |
+| D2.10 | `06_action_report/` (`report.py`, new `cvss.py`) | all |
+| D2.11 | `premises/` (structured yaml) | all |
+| D2.12 | `03_static_analysis/assessor/skills/` | last (needs a full run) |
+Integrator wires D2.1-D2.3 into `prefilter.py`, D2.5/D2.6/D2.7 into the Node 03 stage list and the gate.
+
+## D2.1 Version normaliser
+1. Write `normalise(raw: str, scheme_hint: str) -> {"norm": str|None, "raw": raw, "extra": str}`.
+2. Rules: `6.1.188+git0+8f8e6f6849` -> `6.1.188` (extra = the git part); `2.39+git0+ce65d944e3` -> `2.39`;
+   `10.5p1` -> `10.5.p1` comparable as OpenSSH (`p` = portable release number); `1.9.17p1` -> sudo-style
+   (`1.9.17` < `1.9.17p1` < `1.9.18`); unknown pattern -> `norm: None`.
+3. Tests: a table of 12 examples (each pattern, plus 3 unknowns).
+4. Integration note: the prefilter version compare must call `normalise` and treat `None` as unknown.
+
+## D2.2 Simple fix proof (deterministic Fixed)
+1. `fix_status(component, version, advisory, src_location) -> {"result": fixed|not_fixed|unclear, "evidence": [...]}`.
+2. **Version rule:** fixed if a non-NVD source (CNA, OSV, distro, kernel CNA per-branch record) says the fixed version is
+   <= the normalised shipped version AND NVD agrees or is silent. Evidence kinds: `advisory_non_nvd` + `nvd`.
+3. **Patch rule:** Yocto cve-check detail `fix-file-included` (or a recipe patch whose name/header names the CVE) AND
+   every code hunk of the upstream fix appears in post-fix form in the exact source (`-src` RPM tree). Evidence:
+   `package_lists` (recipe patch list from SPDX) + `source_code`.
+4. **Hunk check:** for each code hunk of the fix (skip tests/docs): if the added lines are present and the removed lines
+   are absent in the shipped file -> post-fix; the opposite -> pre-fix; else unclear. Any pre-fix -> `not_fixed`;
+   any unclear -> `unclear`.
+5. Never use a failed `git apply` as evidence.
+6. Tests: post-fix fixture -> fixed; one pre-fix hunk -> not_fixed; mixed -> unclear; NVD-only -> unclear.
+
+## D2.3 Copies per component
+1. `copies(component) -> {"copies": [...], "complete": bool, "limits": [...]}`:
+   packaged copies (RPM file lists of the component's packages), linked copies (`DT_NEEDED`/dlopen on its sonames),
+   embedded copies (debug-info compile-unit paths containing the component's own source file names - names from its
+   `-src` RPM), language bindings.
+2. `complete = true` when every shipped ELF with debug info was checked; ELFs without debug info (e.g. the 54 ppm files)
+   are listed in `limits`. They block a closure only for components whose library they link (`DT_NEEDED`) or whose name
+   appears in their strings.
+3. Replace the refusal "deferred ppm scope: no catalog markers" with this answer.
+4. Tests: fixture with a statically linked library -> embedded copy found; stripped file without a link -> limit only.
+
+## D2.4 Release fact tables (built once per release)
+1. `build_tables.py` runs `build_options()` for every shipped recipe, `kernel_config()` for the whole config,
+   `debug_functions()` for every shipped ELF with debug info, and writes `release_facts/<PLAN>/build_options.json`,
+   `kernel_config.json`, `dwarf_index.json`, `MANIFEST.sha256`.
+2. Run it in the background; it may take hours. Lookups (D1.4) read these tables first when present.
+3. Test: tables validate; a lookup uses the table when it exists.
+
+## D2.5 Cheap "not built" lane in Node 03 (before the assessor)
+1. For each copy and each vulnerable function (from D2.7):
+   - userspace: `function absent in debug info` AND `build option off` -> not built for that copy;
+   - kernel: `CONFIG_X` not set AND the Makefile line compiling the file uses `CONFIG_X` (simple directory or object rule
+     found with grep) -> not built.
+2. All copies not built -> Not Affected `vulnerable_code_not_present` with two evidence kinds; skip the assessor.
+3. Header or macro fixes -> never closed here.
+4. Tests: closes only with both kinds; header fix -> not closed.
+
+## D2.6 Claim checker (8 easy types) inside the gate
+1. The assessor may add `"claims": [{"type": ..., "args": {...}}]` to `finding.json` (update the skill in D2.12).
+2. `check(claim) -> pass|fail|not_checkable` for: `file_not_shipped`, `library_not_loaded`, `api_not_imported`,
+   `build_option_off`, `function_absent_dwarf`, `config_symbol_off` (simple Makefile check), `ssh_forwarding_disabled`,
+   `file_writable_only_by`.
+3. Gate change (integrator, in `decide.py`): an assessor closure needs, in addition to Drop 1 rules, every claim = pass.
+4. Tests: one pass, one fail, one not_checkable per type.
+
+## D2.7 Vulnerable functions from the pre-fix code
+1. From each fix commit: for each code hunk, open the file at the fix's **parent** commit and find the function around
+   the changed lines (tree-sitter C parser is already installed).
+2. Functions present only after the fix -> `added_by_fix` (never searched).
+3. Hunks in headers or macros -> kind `header_or_macro`.
+4. Output `vuln_functions.json` per case; the packet (D1.3) and cheap lane (D2.5) use it.
+5. Test: K1-like fixture where the fix adds helpers -> helpers in `added_by_fix`.
+
+## D2.8 Old deterministic fixes
+1. Advisory order: Node 02 refreshes and writes the snapshot; Node 00 reads it by sha256 (then remove the refresh
+   workaround from `batch_full.sh`).
+2. Registry: the real file is `<PLAN>.yaml` (same bytes, same sha); no symlink to the old plan name.
+3. Shipped scope accepts copies index schema `/3`.
+4. Shipped-list generator writes the real embedded-index state.
+5. Verified shipped lists need no signature (existing owner decision): stop raising `SHIPPED_SET_UNDECLARED` for them.
+6. Tests for each.
+
+## D2.9 Node 05 output quality
+1. Basis validator: a closed card must cite a fact that implies its VEX reason; otherwise Under Investigation.
+2. `blocking_reason_codes`: codes skipped by the R3 prerequisite exception get `skipped_by: R3_prerequisite`.
+3. Fixed cards carry no not_affected justification.
+4. Explicit policy row for `REACHABILITY_COVERAGE_UNKNOWN` and timeouts: blocks closures (as today), open item text
+   "tool did not finish - re-run". (Only blocks; no loosening.)
+
+## D2.10 Reports and CVSS
+1. `finding.md` per case: metadata; source and build verification; fix verification; Step 1; Step 2; decision; for
+   Affected: trigger, impact, CVSS table (8 metrics with reasons), risk comment; limits; summary comment.
+2. `cvss.py`: CVSS 3.1 base score computed from the vector with the formula of the public specification (never estimated);
+   tests reproduce 5 published example scores.
+3. The assessor proposes the vector for Affected (skill update in D2.12); code computes the score.
+4. OpenVEX drafts with an impact statement; nothing published.
+
+## D2.11 Structured premises
+1. Convert `premises/<CARD>.md` to `premises/<CARD>.yaml` (id, statement, verified_from path+sha, status, date).
+2. Rebuild the interface catalog from this plan's image (the old one came from an older plan).
+3. Closures list the premise ids they rely on; unverified premises cannot support a closure (gate check).
+
+## D2.12 Skill refinement
+1. Add to the skill: claims (D2.6), vulnerable functions file (D2.7), CVSS vector rules (D2.10), premise ids (D2.11).
+2. After each full run: collect `check.py` flags and auditor disagreements; change the skill with general rules only;
+   one CHANGELOG line each; max 3 rounds.
+
+**Drop 2 is done when:** a full run shows a higher answered share than Drop 1, `check.py` exits 0, the recheck sample
+agrees, the full test command passes, mutation testing ran once.
+
+---
+
+# PART 12 - DROP 3 TASKS (harder improvements, only if Drop 2 numbers show the need)
+
+Decide from `work/status_drop2.md`: do a Drop 3 task only if its row in "top reasons for Under Investigation" is
+large enough to justify it.
+
+## D3.1 Kernel: resolved config and full Makefile owner chain
+1. Resolve the config: kernel source at the registry commit + the plan's defconfig + `make ARCH=<arch> alldefconfig`
+   in a scratch folder; compare every defconfig value with the result; record values that were not honoured.
+2. Owner chain: for a source file, list every Makefile rule (`obj-y`, `obj-$(CONFIG_X)`, composite objects `foo-y`,
+   `foo-objs`), parent directories (`obj-$(CONFIG_X) += dir/`), `select` relations, `#include` of `.c` files.
+   A directory gate counts only if exactly one rule descends into the directory. Reuse the existing Kbuild parser.
+3. Driver binding: a built driver counts as used only if a device-tree node with its compatible string is enabled or a
+   boot script loads it.
+4. Feed `config_symbol_off` (D2.6) with the full owner chain.
+
+## D3.2 Full fix proof for backports
+1. Branch model per target: does the shipped tree merge upstream stable tags (are stable tags ancestors)?
+2. Not stable-merged: search history restricted to the fix's paths (with timeouts) for the CVE id, the fix subject and
+   the fixed code; a found commit counts only if its `git patch-id` equals the fix's.
+3. Stable-merged: every commit of the fix is an ancestor of the shipped revision.
+4. Always search for later reverts (by sha and subject).
+5. Clean reverse-apply supports "present"; clean forward-apply supports "absent"; a failed apply proves nothing.
+
+## D3.3 Call sites from binaries
+1. For each program that imports a vulnerable API: disassemble (capstone, mode from the ELF machine type), find calls to
+   the API's PLT entry, map each address to file:line with the debug line table, read the call from the exact source.
+2. Literal-argument check: if the relevant argument is a literal (format string, charset name, option constant), check
+   it against the trigger condition (`literal_argument_safe` claim).
+3. Add the call sites to the packet.
+
+## D3.4 Markers for stripped files
+1. From each component's own library: exported names, version strings, 2-3 unique strings.
+2. Scan stripped files (the 54 ppm files and others) for them: hit -> a copy; clean -> checked.
+3. Opaque areas (files that cannot be parsed) are limits scoped to the component kinds they could contain.
+
+## D3.5 Full claim checker
+Add: `fix_hunks_present`, `fix_ancestor`, `patch_id_equal`, `introduced_after_base`, `listener_not_exposed`
+(loopback/Unix socket only AND forwarding off), `literal_argument_safe`, `driver_not_bound`, `no_cli_command_reaches`
+(needs a CLI inventory from company source).
+
+## D3.6 Company code compile databases and selective graphs
+1. Convert the 115 company compile logs (`detailed_logs`) to compile databases with the existing log-to-database script.
+2. Use them as exact context for company call sites; build call graphs **only** for company programs where many cases
+   stay Under Investigation for "caller unknown".
+
+## D3.7 Runtime facts on a lab card (read-only)
+Only with a lab card running the same build (build-ids match): service enabled/running, listening ports, loaded
+modules. Read-only commands from a fixed list; results add Affected conditions; "not running" never closes a case.
+
+## D3.8 Other cards and reuse
+Run other cards one at a time; reuse a decision only when the code, the build state and every premise are verified the
+same on the new target. Record reopen triggers per closure (config change, new interface, new version).
+
+## D3.9 Graph completeness (C1-C9) and graph validation
+Only if graph-based "not reachable" closures are ever needed. Code is kept; nothing to do until then.
+
+---
+
+# PART 13 - TROUBLESHOOTING (IF X HAPPENS, DO Y)
+
+| # | If this happens | Do this |
+|---|---|---|
+| 1 | A file name in this plan does not exist | `grep -rn "<distinctive text>" <REPO>`; use the real file; note the difference in your hand-off |
+| 2 | Two files look like the right one | pick the one the pipeline imports (`grep -rn "import <module>"`); never create a third |
+| 3 | A test you did not touch fails | check `scripts/expected_failures.txt`; listed -> ignore; not listed -> hand-off note, do not fix |
+| 4 | The frozen check (`sha256sum -c`) fails | someone edited a frozen file: restore it from git (`git checkout drop1 -- <file>`), never re-freeze |
+| 5 | Your test still fails after 3 attempts | restore your last passing state, write `PARKED.md`, hand off |
+| 6 | The pipeline asks for a credential | read it from `.env` by variable name; if missing, run in inbox mode; never type or log a value |
+| 7 | A command wants to reach another host | do not run it; write the need in `REQUESTS.md` |
+| 8 | An sstate archive is not found for a recipe | the recipe may be compiled in this plan: look in `detailed_logs`; else `unknown` |
+| 9 | Two sstate archives match the recipe | use only the one whose binary build-id equals the shipped one; none matches -> `unknown` |
+| 10 | No `/boot/config*` in any kernel RPM | use the plan's defconfig, marked `defconfig_not_resolved`; never enough alone for a closure |
+| 11 | A binary has no `-dbg` file | `debug_functions` returns `unknown`; no closure from debug info for that copy |
+| 12 | The advisory has no fix commit | vulnerable code from the advisory text only; closures need other evidence (not built, not shipped) |
+| 13 | The advisory names functions that are not in the shipped source | probably added by the fix; find the function the fix changes in the code before the fix |
+| 14 | The assessor returns text instead of JSON | `validate_or_fallback` makes it Under Investigation; if frequent, tighten the skill's Output section |
+| 15 | The assessor cites files that are not in the packet | the gate rejects it; add the skill rule "cite only packet files or helper results" |
+| 16 | The auditor never disagrees | check that it gets the full packet; run the recheck sample; if all agree on wrong cases, strengthen `auditor.md` |
+| 17 | The auditor always disagrees | read 5 reasons; if they are format issues, fix the finding format; if real, fix the skill |
+| 18 | Many cases "awaiting assessor" | more sub-agents (max 6) or severity order (PART 9.3); the run is still complete |
+| 19 | A K case flips (K6/K10/K12) | stop; find the last merge that changed it; revert it (`git revert -m 1 <merge>`); fix in its task |
+| 20 | Node 03 is still slow | a heavy stage still runs: check the stage list (D1.1); look at `static_progress.jsonl` stage times |
+| 21 | A timeout makes everything unknown | the timeout must only affect its own stage; report in `PARKED.md` for Drop 2 (D2.9) |
+| 22 | `decision.json` format changed | revert; only add new fields, never rename or remove |
+| 23 | Two runs are using the same cache | the lock (D1.7) should stop the second; if not, stop the newer run and fix the lock |
+| 24 | Results differ between two identical runs | check the run manifests (commit, dirty, registry sha); compare cache keys; report |
+| 25 | The cve-check JSON has a different shape than expected | print its top-level keys and one entry; adapt `list.py`; never guess fields |
+| 26 | A premise cannot be read from the image | write it as `unverified` with the reason; it cannot support a closure |
+| 27 | You are unsure whether a change loosens safety | do not make it; write it in `DECISIONS.md` as a question for the next drop |
+| 28 | The full run finds many "differs from cve-check" | that list is for the auditor, not an error by itself; check 5 at random |
+| 29 | Mutation testing runs longer than 30 minutes | stop at the time limit; record what ran; do not repeat it after small fixes |
+| 30 | Something is not covered here | choose the result that is Under Investigation instead of a closure, write `PARKED.md`, continue |
+
+---
+
+# PART 14 - CHECKLISTS
+
+## 14.1 Before you start a task (worker)
+- [ ] I read PART 0-7, my task, PART 13 and PART 14.
+- [ ] I am in my own worktree `../wt-<TASK>` on branch `wp/<TASK>`.
+- [ ] I know which files I own; I will not edit any other file.
+- [ ] I updated `work/STATUS.md` to "running".
+
+## 14.2 Before you hand off (worker)
+- [ ] I wrote the tests first and they now pass.
+- [ ] I ran only my own test files (not the full suite, not mutation tests).
+- [ ] `sha256sum -c scripts/v2_tests.sha256` still passes.
+- [ ] No credentials, hostnames or URLs in my files.
+- [ ] My hand-off note has all six headings (PART 5.6).
+- [ ] `work/STATUS.md` says "done".
+
+## 14.3 Before each merge (integrator)
+- [ ] The hand-off note is complete; the "Integration needed" items are clear.
+- [ ] The branch touches only the files the task owns (`git diff --stat drop1...wp/<TASK>`).
+- [ ] After the merge: the task's tests + frozen check pass; otherwise revert.
+- [ ] Integration hooks added; their tests pass.
+- [ ] Worktree and branch removed.
+
+## 14.4 Before each full run (integrator)
+- [ ] All Drop tasks merged or parked.
+- [ ] New empty `<OUT>`.
+- [ ] No other batch running on the same cache.
+- [ ] Advisory cache refreshed (Drop 1) / Node 02 snapshot order fixed (Drop 2).
+- [ ] Sub-agents ready for the inbox (if no API key).
+
+## 14.5 Status page template (`work/status_drop<N>.md`)
+```
+Drop <N> - <date>
+Run folder: <OUT>   commit: <sha>   registry sha: <sha>
+Counts: total T | Not Affected a (component_not_present x, not_present y, not_in_execute_path z, cannot_be_controlled w)
+        | Fixed b | Affected c | Under Investigation d (awaiting assessor e)
+Source of final answers: engine f | assessor g
+Checks: check.py flags h | recheck sample agree i/j | K6/K10/K12 ok?
+Median seconds per CVE: s
+Top 3 reasons for Under Investigation: 1. ... 2. ... 3. ...
+Fixes made in the loop: <list with CHANGELOG lines>
+Parked: <PARKED.md items added>
+Requests: <REQUESTS.md items added>
+Full test command: <result>   Mutation testing: <result>
+Next: <Drop N+1 tasks chosen from the top reasons>
+```
+
+## 14.6 Drop 1 finished?
+- [ ] Full run complete; every CVE has a status.
+- [ ] `check.py` exit 0; recheck sample all agree.
+- [ ] K6, K10, K12 Not Affected with cited facts.
+- [ ] Every assessor closure: high confidence, 2 evidence kinds, valid files, auditor agree.
+- [ ] Full test command passed (only listed failures); mutation testing ran once.
+- [ ] `work/status_drop1.md` written.
