@@ -1,0 +1,689 @@
+# 66 - Node 04 dynamic: the drops plan, written for an AI that follows instructions literally
+
+Status: **the plan to execute** for Node 04, 2026-12-05. Static Drop 1 (doc 65) is done; this plan adds dynamic
+(runtime) evidence in three drops. Doc 65 stays in force: its golden rules (PART 2), git workflow and hand-off notes
+(PART 5) and testing policy (PART 6) apply here unchanged. Read doc 65 PART 2, 5 and 6 first if you have not.
+
+Pilot: card `<CARD>`, release `<REL>`, plan `<PLAN>`. Real values are in the KB. Placeholders only in committed files.
+
+**Contents**
+- PART 0 - How to use this document
+- PART 1 - What dynamic is for, and what it must never do
+- PART 2 - Extra golden rules for dynamic
+- PART 3 - Words you must know
+- PART 4 - Targets, identity and scope (the most important part)
+- PART 5 - Data formats
+- PART 6 - How dynamic evidence changes answers
+- PART 7 - Dynamic Drop 1 tasks (step by step)
+- PART 8 - Dynamic Drop 1 run loop
+- PART 9 - Dynamic Drop 2 tasks
+- PART 10 - Dynamic Drop 3 tasks
+- PART 11 - Troubleshooting
+- PART 12 - Checklists
+
+---
+
+# PART 0 - HOW TO USE THIS DOCUMENT
+
+1. Read PART 0-6 completely, then your own task, then PART 11 and 12.
+2. Do the steps in order. Do not merge or "improve" steps.
+3. If a step says "STOP", stop and write your hand-off note (doc 65 PART 5.6).
+4. If something is not covered: choose the result that runs **no command** on a target and gives **no closure**,
+   write it in `PARKED.md`, continue.
+5. Never guess a fact. A runtime fact you did not observe is `unknown`.
+
+---
+
+# PART 1 - WHAT DYNAMIC IS FOR, AND WHAT IT MUST NEVER DO
+
+## 1.1 What dynamic adds
+
+Static analysis (Nodes 00-03 + the assessor) answers: is the code present, fixed, built, and who could reach it.
+Some facts can only be seen on a running system. Dynamic answers exactly those, **read-only**:
+
+| Runtime question | Example | Why it matters |
+|---|---|---|
+| Is the service enabled / running? | is `x-daemon` active? | an enabled service is a real path |
+| Which ports and sockets listen, and which process owns them? | `ss -lntup` | Step 1 (who can reach the code) |
+| What is the **effective** daemon configuration? | `sshd -T` shows `allowtcpforwarding` | config files can be overridden at runtime |
+| Which kernel modules are loaded? | `/proc/modules` | built-as-module is not the same as loaded |
+| Which libraries does a running process have mapped? | `/proc/<pid>/maps` | proves a process really uses the library |
+| What do the firewall rules, mounts, namespaces, sysctls look like? | `nft list ruleset`, `/proc/mounts` | premises (product facts) |
+
+Gian's method uses dynamic the same way: a **read-only live evidence set per release**, used to check product facts
+(premises). His team found that a reviewer's premise ("no network namespaces") was wrong only by looking at a live
+system. That is our main use too.
+
+## 1.2 What dynamic must never do
+
+- Never change anything on a target: no writes, no restarts, no config changes, no package installs, no crash or race tests.
+- Never run a command that is not in the read-only catalog (PART 7, DY1.3).
+- Never touch a production card. Only targets listed in `dynamic/targets.yaml` with role `sim` or `lab`.
+- Never use a runtime fact from one target as a fact about another target unless PART 4 allows it.
+- Never let a "not running" / "not listening" observation close a CVE by itself.
+- Never disable SSH host-key checking. Never write credentials anywhere.
+
+---
+
+# PART 2 - EXTRA GOLDEN RULES FOR DYNAMIC
+
+| # | Rule | Never do this |
+|---|---|---|
+| D1 | Read-only commands only, from the catalog, as an argument list (no shell strings). | `ssh target "systemctl restart x"`; `sh -c "...; ..."` |
+| D2 | Every command has a timeout (default 20 s) and an output size limit (default 2 MB). | waiting forever on a hung command |
+| D3 | Every command and its full output is saved with sha256 (audit log). | running a probe without saving its output |
+| D4 | Identity first: no probe result is used until the target's identity check passed (PART 4). | using a simulator's kernel version as the card's |
+| D5 | Simulator facts have scope `sim`. They never describe the card's kernel or binaries. | "module loaded on GSIM, so loaded on the card" |
+| D6 | "Not observed" is never proof of absence. | "port not listening -> Not Affected" |
+| D7 | A runtime observation that **contradicts** a static closure makes that closure Under Investigation and re-checked. | ignoring a contradiction |
+| D8 | One run per target at a time; max 4 commands per second per target. | flooding a target |
+| D9 | Unknown host key, refused login or missing credential -> stop that target, write `REQUESTS.md`. | trying other credentials or turning off checks |
+| D10 | Commands found on Confluence or in docs enter the catalog only through the allowlist checker (DY1.3). | copying a wiki command into code |
+
+---
+
+# PART 3 - WORDS YOU MUST KNOW
+
+| Word | Meaning |
+|---|---|
+| target | a running system we may read: GSIM (a VM), WACSIM (a container), later a lab card |
+| GSIM | simulator VM; x86; its own kernel (not the card's kernel) |
+| WACSIM | simulator container; shares the **host's** kernel (not the card's kernel) |
+| lab card | real card hardware running the same build (Drop 3, only if available) |
+| card | the real product hardware (`<CARD>`, Arm). Never touched. |
+| transport | how a command reaches a target: `ssh` (GSIM, lab) or `systemd-run -M <machine>` (WACSIM) |
+| catalog | the fixed list of allowed read-only commands (argument lists with typed placeholders) |
+| probe | one catalog command run on one target |
+| observation | the saved result of a probe: command, output, sha256, time, target, identity result |
+| snapshot | the standard set of probes run once per target per release (PART 7, DY1.4) |
+| identity check | proof that a target's files match the plan's files (PART 4) |
+| scope | what an observation may describe: `card` (lab card, same build), `sim` (simulator only), `none` |
+| runtime question | a typed question the assessor or a premise needs answered (PART 5.3) |
+| fact store | cached observations reused across CVEs (key: release, target, question, subject) |
+
+---
+
+# PART 4 - TARGETS, IDENTITY AND SCOPE
+
+## 4.1 The targets file `dynamic/targets.yaml`
+
+```yaml
+- id: gsim-1
+  kind: gsim                  # gsim | wacsim | lab
+  role: sim                   # sim | lab   (never "prod")
+  arch: x86_64
+  kernel: own                 # own (VM kernel) | host (container shares the host kernel) | card (lab card)
+  transport: ssh              # ssh | machinectl
+  address_env: GSIM_ADDR      # name of the .env variable holding the address (never the address itself)
+  user_env: GSIM_USER         # name of the .env variable holding the login user
+  key_env: GSIM_KEY_PATH      # name of the .env variable holding the key file path
+  release: <REL>
+  build_note: "x86 simulator build of the same release"
+- id: wacsim-1
+  kind: wacsim
+  role: sim
+  arch: x86_64
+  kernel: host
+  transport: machinectl
+  machine_env: WACSIM_MACHINE
+  release: <REL>
+```
+Find the existing simulator registry first (the KB and the old dynamic code mention a GSIM registry row with
+`own_kernel`); reuse its values, do not invent new ones. Addresses and users live only in `.env`.
+
+## 4.2 The identity check (run before using any observation)
+
+For each target, once per run:
+
+| Check | How | Result if it fails |
+|---|---|---|
+| release | `/etc/os-release` (and any product version file the KB names) shows `<REL>` | target unusable for this plan |
+| file hashes | `sha256sum` of a fixed list of plan files on the target (unit files, `sshd_config`, daemon configs, firewall rule files) compared with the same files in the plan's image | each file gets `match` / `differs` / `missing` |
+| binary build-ids | `readelf -n` of key binaries vs the plan's binaries | for simulators these will **not** match (x86 vs Arm): expected |
+| kernel | `uname -r`, `uname -m` | recorded; never compared with the card's kernel for scope `card` |
+
+## 4.3 Scope rules (what an observation may be used for)
+
+| Observation kind | Target kind | Scope | Allowed use |
+|---|---|---|---|
+| service enabled/running, unit options | sim | `sim`, and `config_equivalent` if the unit file hash matches | Affected support and premise checking; never a closure alone |
+| effective daemon config (`sshd -T`, etc.) | sim | `config_equivalent` only if the config file hash matches **and** the daemon version string matches | premise checking; contradiction detection |
+| listeners and owning processes | sim | `sim` | Step 1 hints; Affected support |
+| firewall rules | sim | `config_equivalent` if the rule files match; kernel netfilter behaviour is never taken from a sim | premise checking |
+| kernel facts (modules, sysctls, `/proc/config.gz`, `uname`) | sim | `none` for the card | **never** used for the card |
+| library mapped in a process | sim | `sim` | Affected support (hint) |
+| anything | lab card with matching build-ids | `card` | all uses in PART 6 |
+
+---
+
+# PART 5 - DATA FORMATS
+
+## 5.1 Observation `dynamic/store/<target>/<release>/<question>__<subject>.json`
+
+```json
+{
+  "id": "obs-<sha256 of target+question+subject+time>",
+  "target": "gsim-1", "target_kind": "gsim", "release": "<REL>", "plan": "<PLAN>",
+  "question": "service_running", "subject": {"unit": "x-daemon.service"},
+  "catalog_id": "systemctl_is_active",
+  "argv": ["systemctl", "is-active", "x-daemon.service"],
+  "transport": "ssh",
+  "exit_code": 0, "stdout_sha256": "...", "stdout_path": "dynamic/raw/<id>.out", "stderr_path": "dynamic/raw/<id>.err",
+  "parsed": {"value": "active"},
+  "identity": {"release": "match", "file_hashes": {"lib/systemd/system/x-daemon.service": "match"}, "build_ids": "differs"},
+  "scope": "sim|config_equivalent|card|none",
+  "observed_at": "2026-12-05T10:00:00Z", "valid_until": "next release or 7 days",
+  "result": "yes|no|unknown"
+}
+```
+
+## 5.2 Snapshot index `dynamic/store/<target>/<release>/snapshot.json`
+List of observation ids for the standard snapshot (DY1.4) plus the identity result.
+
+## 5.3 Runtime questions (from the assessor and from premises)
+
+The assessor adds to `finding.json`:
+```json
+"runtime_questions": [
+  {"question": "service_running", "subject": {"unit": "x-daemon.service"}, "why": "Step 1: is the parser's service active?"},
+  {"question": "port_listening", "subject": {"port": 830, "proto": "tcp"}, "why": "NETCONF entry"}
+]
+```
+Allowed questions (Drop 1): `service_enabled`, `service_running`, `port_listening`, `listener_owner`,
+`effective_config`, `module_loaded`, `lib_mapped`, `file_mode`, `firewall_rule_present`, `namespace_present`,
+`mount_option`, `sysctl_value`. Any other question -> `unknown`, never run.
+
+## 5.4 Dynamic result per case `dynamic.json` (keep the existing file; add these fields)
+```json
+"drop1": {
+  "answered": [{"question": "...", "subject": {}, "result": "yes|no|unknown", "scope": "...", "observation": "obs-..."}],
+  "contradictions": [{"claim": "...", "observation": "obs-...", "detail": "..."}],
+  "not_run": [{"question": "...", "reason": "not in catalog | no usable target | identity failed | scope none"}]
+}
+```
+
+---
+
+# PART 6 - HOW DYNAMIC EVIDENCE CHANGES ANSWERS
+
+New evidence kind for the acceptance gate (doc 65 PART 7.5): `runtime_observation`.
+
+| Situation | Effect |
+|---|---|
+| observation shows the vulnerable service running / port listening / library mapped (scope `sim`, `config_equivalent` or `card`) | supports Affected (adds the condition and raises priority); can turn Under Investigation into Affected **only if** present + not fixed + built are already yes |
+| observation contradicts a closure (e.g. closure says "forwarding disabled", `sshd -T` shows it enabled with matching config hash) | the closure becomes Under Investigation, `open_question` names the contradiction, the case is re-assessed; this is a "flag" in `check.py` |
+| observation contradicts a premise | the premise becomes `contradicted`; every closure that used it is re-checked |
+| observation confirms a premise (scope `config_equivalent` or `card`) | the premise gets `verified_runtime` |
+| observation says "not running / not listening / not loaded" | **never** closes a CVE by itself. Drop 2 rules allow it as one evidence kind in narrow cases (PART 9). |
+| scope `none` or identity failed | ignored, listed under `not_run` with the reason |
+
+Dynamic never writes the final status. Node 05 reads `dynamic.json` and the store, applies this table, and the
+acceptance gate rules of doc 65 stay as they are.
+
+---
+
+# PART 7 - DYNAMIC DROP 1 TASKS (STEP BY STEP)
+
+Goal of Dynamic Drop 1: **every full run collects a read-only snapshot from each simulator, checks identity, answers
+the assessor's runtime questions, verifies product facts, and feeds Node 05 with the PART 6 rules.** No trigger probes,
+no lab card, no exploits.
+
+## 7.0 Task table
+
+| Task | Who | Owns (edit only these) | Starts |
+|---|---|---|---|
+| DY1.0 | integrator | `work/dynamic_inventory.md`, branch `drop1-dyn` | first (about 30 min) |
+| DY1.1 | worker A | `dynamic/targets.yaml`, `dynamic/targets.py`, `dynamic/identity.py` | after DY1.0 |
+| DY1.2 | worker B | `dynamic/connector.py`, `dynamic/audit_log.py` | after DY1.0 |
+| DY1.3 | worker C | `dynamic/catalog.yaml`, `dynamic/catalog.py` | after DY1.0 |
+| DY1.4 | worker A (after DY1.1) | `dynamic/snapshot.py`, `dynamic/store.py` | after DY1.1-DY1.3 merged |
+| DY1.5 | worker B (after DY1.2) | `dynamic/answer.py`, `04_dynamic_analysis/dynamic.py` | after DY1.1-DY1.3 merged |
+| DY1.6 | worker D | `premises/verify_runtime.py` | after DY1.0 |
+| DY1.7 | worker E | `05_final_decision/adapter.py`, `05_final_decision/decide.py` | after DY1.0 |
+| DY1.8 | worker D (after DY1.6) | `03_static_analysis/assessor/skills/*`, `eval/check.py` | after DY1.0 |
+| DY1.9 | worker C (after DY1.3) | `dynamic/fake_target.py`, `dynamic/tests/` | after DY1.3 |
+
+Folder `dynamic/` is new, under `<REPO>/04_dynamic_analysis/dynamic/` (use that path for every `dynamic/...` file
+above). No two tasks own the same file.
+
+---
+
+## DY1.0 - Inventory of existing dynamic work (INTEGRATOR)
+
+**Purpose:** do not lose earlier dynamic work and do not rebuild what exists.
+
+1. List what exists:
+   ```bash
+   cd <REPO> && git worktree list && git branch -a | grep -i dyn
+   ls <REPO>/04_dynamic_analysis/
+   grep -rn "DYN_" <REPO>/05_final_decision/engine/policy_engine/policy.yaml | head -30
+   ```
+   The KB mentions: branches `feature/ctmr-dynamic`, and worktrees for dynamic decision, identity and planner work;
+   an external probe tool folder with `connectors.py` and an argument-list catalog (task T-17-04) with quoting done
+   only in the connector; a simulator registry row with `own_kernel`; owner answers in the KB `decisions.md`
+   (simulator results stay scope `sim`).
+2. For each branch: `git log --oneline main..<branch> | head -50` and `git diff --stat main...<branch>`.
+3. Write `work/dynamic_inventory.md`: per branch and folder - what it does, whether its tests pass
+   (`git stash; git switch <branch>; run its tests; git switch -`; never on main's working tree with uncommitted
+   changes), and a decision: **reuse** (merge or copy into the owned files of a DY1 task), **ignore**, or **park**.
+4. If a branch already implements a DY1 task correctly (tests pass, read-only, argument lists), tell that task's
+   worker to start from it.
+5. `git switch main && git switch -c drop1-dyn`. Create one worktree per DY1 task (doc 65 PART 5.2).
+- STOP and hand the inventory to the workers.
+
+---
+
+## DY1.1 - Targets and identity check (worker A)
+
+1. Write `dynamic/targets.yaml` as in PART 4.1. Fill kinds, arch, kernel type and transport from the existing
+   simulator registry and the inventory. Only variable **names** for addresses, users, key paths, known-hosts files.
+2. `dynamic/targets.py`:
+   ```python
+   def load_targets(path) -> list[Target]: ...        # validate: role in {sim, lab}; kind in {gsim, wacsim, lab}
+   def usable_targets(release) -> list[Target]: ...   # role sim/lab, release matches, .env variables present
+   ```
+   Missing `.env` variable -> target skipped with reason "credential not configured" (never ask, never guess).
+3. `dynamic/identity.py`:
+   ```python
+   IDENTITY_FILES = [  # plan files whose hashes we compare; extend from premises/<CARD>.md sources
+       "etc/os-release", "etc/ssh/sshd_config", "etc/nsswitch.conf",
+       # + every unit file and daemon config named in premises/<CARD>.md
+   ]
+   def check_identity(target, run) -> dict:
+       """Returns {"release": match|differs, "file_hashes": {path: match|differs|missing},
+                   "build_ids": match|differs|not_checked, "kernel": {"release": ..., "machine": ...}}"""
+       # 1. run catalog id "os_release"; compare VERSION/product fields with <REL>
+       # 2. run catalog id "sha256_files" on IDENTITY_FILES; compare with sha256 of the same files in the plan image
+       # 3. run catalog id "readelf_buildid" on 3 key binaries; compare with the plan's build-ids
+       # 4. run catalog id "uname"
+   def scope_for(observation_kind, target, identity) -> str:   # implements the table in PART 4.3 exactly
+   ```
+4. Tests (`dynamic/tests/test_identity.py`, using the fake target from DY1.9 or a stub): release mismatch -> unusable;
+   file hash match -> `config_equivalent` allowed for that file; kernel facts on a sim -> scope `none`;
+   lab target with matching build-ids -> scope `card`.
+- Done when: tests pass; `scope_for` matches PART 4.3 row by row (one test per row).
+
+---
+
+## DY1.2 - Connector and audit log (worker B)
+
+1. Start from the existing `connectors.py` if the inventory says reuse. Otherwise write `dynamic/connector.py`:
+   ```python
+   def run(target, argv: list[str], timeout=20, max_bytes=2_000_000) -> Result:
+       """argv is a list. Never a shell string. Returns exit_code, stdout, stderr, duration, truncated flag."""
+   ```
+   - **WACSIM** (`transport: machinectl`): execute locally
+     `["systemd-run", "-M", <machine>, "--wait", "--pipe", "--quiet", "--collect", "--"] + argv`.
+     (This creates only a short-lived transient unit inside the container and removes it; it is the agreed read-only
+     transport.)
+   - **GSIM / lab** (`transport: ssh`): execute locally
+     `["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes",
+       "-o", "UserKnownHostsFile=<path from .env>", "-i", <key path from .env>, "<user>@<address>", "--", shlex.join(argv)]`.
+     Quoting with `shlex.join` happens **only here** (agreed rule). Never `StrictHostKeyChecking=no`.
+   - Use `subprocess.run([...], capture_output=True, timeout=timeout)`; never `shell=True`.
+   - Rate limit: max 4 commands per second per target; one connector session per target at a time (lock file).
+2. `dynamic/audit_log.py`: append one JSON line per command to `dynamic/audit/<date>.jsonl`:
+   time, target id, catalog id, argv, exit code, stdout/stderr sha256 and paths, duration. Never log credentials,
+   addresses or key paths (log the target id only).
+3. Before running, the connector calls `catalog.validate(argv)` (DY1.3); invalid -> refuse, log, return `refused`.
+4. Tests: argv with `;` or `&&` refused; WACSIM wrapper argv built correctly; ssh argv contains
+   `StrictHostKeyChecking=yes` and never `=no`; timeout returns `timeout` result; output over the limit is truncated and
+   flagged; audit line has no secret values (test with fake `.env` values and assert they are absent).
+- Done when: tests pass. No live target needed.
+
+---
+
+## DY1.3 - Read-only command catalog and allowlist checker (worker C)
+
+1. `dynamic/catalog.yaml` - one entry per allowed command. Placeholders are typed and validated:
+
+| id | argv | placeholders | answers question | parser |
+|---|---|---|---|---|
+| `os_release` | `cat /etc/os-release` | - | identity | key=value |
+| `uname` | `uname -r -m` | - | identity | two fields |
+| `sha256_files` | `sha256sum <paths...>` | paths: must be in the plan's file list | identity | hash per path |
+| `readelf_buildid` | `readelf -n <path>` | path: in plan file list | identity | build-id |
+| `systemctl_list_units` | `systemctl list-units --all --no-pager --plain --no-legend` | - | service_running (bulk) | table |
+| `systemctl_list_unit_files` | `systemctl list-unit-files --no-pager --plain --no-legend` | - | service_enabled (bulk) | table |
+| `systemctl_is_active` | `systemctl is-active <unit>` | unit: `^[A-Za-z0-9@._-]+\.(service|socket|timer)$` | service_running | word |
+| `systemctl_is_enabled` | `systemctl is-enabled <unit>` | unit as above | service_enabled | word |
+| `systemctl_show` | `systemctl show <unit> --property=MainPID,User,ExecStart,ActiveState,SubState` | unit | service details | key=value |
+| `ss_listen` | `ss -lntupH` | - | port_listening, listener_owner | table |
+| `ps_list` | `ps -eo pid,user,comm,args` | - | process list | table |
+| `sshd_effective` | `sshd -T` | - | effective_config (sshd) | key value |
+| `proc_modules` | `cat /proc/modules` | - | module_loaded (scope rules!) | table |
+| `proc_maps` | `cat /proc/<pid>/maps` | pid: integer | lib_mapped | lines |
+| `proc_mounts` | `cat /proc/mounts` | - | mount_option | table |
+| `stat_file` | `stat -c "%a %U %G %n" <path>` | path: in plan file list | file_mode | fields |
+| `sysctl_read` | `sysctl -n <key>` | key: `^[a-z0-9_.]+$` (no `=`) | sysctl_value (scope rules!) | value |
+| `nft_ruleset` | `nft list ruleset` | - | firewall_rule_present | text |
+| `iptables_save` | `iptables-save` | - | firewall_rule_present | text |
+| `ip_netns` | `ip netns list` | - | namespace_present | lines |
+| `ip_link` | `ip -d link show` | - | interfaces | text |
+| `nsswitch` | `cat /etc/nsswitch.conf` | - | premise | text |
+| `resolv` | `cat /etc/resolv.conf` | - | premise | text |
+| `meminfo` | `cat /proc/meminfo` | - | premise | key value |
+
+2. `dynamic/catalog.py`:
+   ```python
+   def build_argv(catalog_id: str, **values) -> list[str]: ...   # fills typed placeholders; raises on invalid value
+   def validate(argv: list[str]) -> bool: ...                    # the allowlist checker
+   ```
+   `validate` returns False if: the program (argv[0]) is not one of the catalog programs; any element contains `;`,
+   `&&`, `||`, `|`, `>`, `<`, `` ` ``, `$(`; or argv matches a write pattern: `systemctl` with start, stop, restart,
+   reload, enable, disable, mask, unmask, kill, set-property, edit; `sysctl` with `-w` or `=`; `ip` with `set`, `add`,
+   `del`, `flush`; `nft` with anything but `list`; `iptables*` with anything but `-save`/`-S`/`-L`; any of `rm`, `mv`,
+   `cp`, `tee`, `dd`, `chmod`, `chown`, `kill`, `reboot`, `shutdown`, `modprobe`, `insmod`, `rmmod`, `mount`, `umount`.
+3. **Importing a command from Confluence or other docs:** write it as a new catalog entry with typed placeholders; it is
+   accepted only if `validate` passes for every allowed placeholder value and it answers one of the PART 5.3 questions.
+   Record where it came from (page title and version) in the entry's `source` field. Otherwise put it in `PARKED.md`.
+4. Tests: every catalog entry builds and validates; 20 bad commands (each write pattern above) are refused; placeholder
+   validation rejects a unit name with `;` and a path outside the plan file list.
+- Done when: tests pass.
+
+---
+
+## DY1.4 - Snapshot collector and store (worker A, after DY1.1-DY1.3 are merged)
+
+1. `dynamic/store.py`: save/load observations (PART 5.1) under `dynamic/store/<target>/<release>/`; raw outputs under
+   `dynamic/raw/`; key = (release, target, question, subject); `get(...)` returns the newest valid observation.
+2. `dynamic/snapshot.py`:
+   ```python
+   SNAPSHOT_IDS = ["os_release", "uname", "systemctl_list_units", "systemctl_list_unit_files", "ss_listen",
+                   "ps_list", "sshd_effective", "proc_modules", "proc_mounts", "nft_ruleset", "iptables_save",
+                   "ip_netns", "ip_link", "nsswitch", "resolv", "meminfo"]
+   def collect(target, release) -> dict:
+       identity = check_identity(target, run)          # DY1.1; if release differs: stop, mark target unusable
+       for cid in SNAPSHOT_IDS:
+           res = connector.run(target, catalog.build_argv(cid))
+           obs = make_observation(target, cid, res, identity)   # parsed + scope_for(...)
+           store.save(obs)
+       write snapshot.json (observation ids + identity)
+   ```
+   Commands that fail (not installed, no permission) are saved with result `unknown` and the stderr; never retried
+   with other privileges.
+3. The snapshot runs **once per target per release** and is reused by every CVE (fact store). Re-collect only when
+   the release changes or the snapshot is older than 7 days.
+4. Tests (fake target): a full snapshot is written; a missing program gives `unknown`; a second call reuses the store.
+- Done when: tests pass; one live read-only snapshot of WACSIM and GSIM collected by the integrator (PART 8.1).
+
+---
+
+## DY1.5 - Answer runtime questions; Node 04 output (worker B, after DY1.1-DY1.3 are merged)
+
+1. `dynamic/answer.py`:
+   ```python
+   def answer(question: dict, release) -> dict:
+       """Returns {"question", "subject", "result": yes|no|unknown, "scope", "observation": id or None, "reason"}"""
+       # 1. question not in the allowed list (PART 5.3) -> unknown, reason "question not allowed"
+       # 2. try the snapshot store first (most questions are answered by the snapshot tables):
+       #    service_running/service_enabled -> systemctl tables; port_listening/listener_owner -> ss table;
+       #    effective_config -> sshd_effective; module_loaded -> proc_modules (scope none for the card!);
+       #    namespace_present -> ip_netns; mount_option -> proc_mounts; firewall_rule_present -> nft/iptables text
+       # 3. otherwise run ONE targeted catalog probe (systemctl_is_active, systemctl_show, proc_maps, stat_file,
+       #    sysctl_read) on each usable target
+       # 4. scope from scope_for(); identity failed or scope none -> result unknown, reason
+   ```
+   For `lib_mapped`: get the service's MainPID (`systemctl_show`), then `proc_maps` for that pid, then look for the
+   library's soname.
+2. `04_dynamic_analysis/dynamic.py`: replace the dry-run plan with: read the case's `finding.json`
+   `runtime_questions` (and premise questions from DY1.6), call `answer()` for each, and write the `drop1` block of
+   `dynamic.json` (PART 5.4). Keep the existing fields of `dynamic.json`. If no usable target exists, write every
+   question under `not_run` with the reason; the run continues.
+3. Contradictions: for every closure claim in `finding.json` evidence of kind `unit_or_config_file` (e.g. "forwarding
+   disabled", "service not enabled"), compare with the matching observation of scope `config_equivalent`/`card`; if they
+   disagree, add a `contradictions` entry.
+4. Tests: question answered from the store; targeted probe used when the store lacks it; kernel question on a sim ->
+   unknown with reason "scope none"; contradiction detected; no target -> all `not_run`.
+- Done when: tests pass; a K case run writes the `drop1` block.
+
+---
+
+## DY1.6 - Verify product facts (premises) against the snapshot (worker D)
+
+1. `premises/verify_runtime.py`: for each line of `premises/<CARD>.md` (or `.yaml` after static Drop 2):
+   - find the matching observation (forwarding -> `sshd_effective`; service/user/listener -> systemctl + ss tables;
+     firewall -> nft/iptables; PANIC_ON_OOPS and other kernel facts -> **not checked on simulators**);
+   - write a status next to the premise: `verified_runtime` (scope `config_equivalent`/`card` and same value),
+     `contradicted` (different value; quote both), or `not_checkable` (scope `sim`/`none`, or no observation).
+2. Write `premises/runtime_check.md` with a table: premise id, static value, runtime value, scope, status, observation id.
+3. A `contradicted` premise is a flag for `check.py` (DY1.8): every closure that cites it must be re-checked.
+4. Tests: same value + config hash match -> verified_runtime; different value -> contradicted; kernel premise on a sim
+   -> not_checkable.
+- Done when: tests pass.
+
+---
+
+## DY1.7 - Node 05 uses dynamic evidence (worker E)
+
+1. In `adapter.py`: read `dynamic.json` `drop1` and pass answered observations to the decision as evidence of kind
+   `runtime_observation` with their scope.
+2. In `decide.py` (after the existing engine and the static acceptance gate), apply PART 6:
+   ```python
+   def apply_dynamic(card, finding, dyn):
+       if dyn.contradictions and card.status in ("Not Affected", "Fixed"):
+           card.status = "Under Investigation"
+           card.open_question = "runtime observation contradicts the closure: " + dyn.contradictions[0].detail
+           card.dynamic_effect = "closure_reopened"
+       elif card.status == "Under Investigation" and finding and \
+            finding.present == "yes" and finding.fixed == "no" and finding.built == "yes" and \
+            any(a.result == "yes" and a.question in EXPOSURE_QUESTIONS and a.scope != "none" for a in dyn.answered):
+           card.status = "Affected"
+           card.dynamic_effect = "exposure_observed"
+       # "no" results never change a status in Drop 1
+   ```
+   `EXPOSURE_QUESTIONS = {"service_running", "service_enabled", "port_listening", "lib_mapped"}`.
+   Keep `decision.json`'s format; add fields `dynamic_effect` and the observation ids used.
+3. The existing `DYN_*` policy rows stay; when dynamic did not run for a question, the decision shows "not run" with the
+   reason (not silently empty).
+4. Tests: contradiction reopens a closure; exposure observed turns Under Investigation into Affected only when
+   present/fixed/built are yes/no/yes; a "no" observation changes nothing; K6, K10, K12 unchanged when no contradiction.
+   New tests that call `decide.run` need verdict-net entries (`VERDICT_NET_UPDATE=1`).
+- Done when: tests pass.
+
+---
+
+## DY1.8 - Skill update and checks (worker D, after DY1.6)
+
+1. Skill (`assessor/skills/investigate-cve-rls.md`), add a section:
+   ```markdown
+   ## Runtime questions
+   - When Step 1 depends on a runtime fact (is a service enabled/running, which port listens, which process owns it,
+     effective daemon configuration, is a library mapped by a running process), add it to "runtime_questions" using
+     only these question types: service_enabled, service_running, port_listening, listener_owner, effective_config,
+     module_loaded, lib_mapped, file_mode, firewall_rule_present, namespace_present, mount_option, sysctl_value.
+   - Never base a Not Affected on a runtime fact being absent. Runtime facts can only support Affected or show a contradiction.
+   - Simulator observations never describe the card's kernel or binaries.
+   ```
+   Add one CHANGELOG line.
+2. `eval/check.py`: add flags: a closure whose evidence or premise is contradicted by a runtime observation; a
+   `runtime_observation` used as a closure's evidence (not allowed in Drop 1); an observation with scope `none` used
+   anywhere; any audit-log line containing a refused command (report, not an error by itself).
+3. Tests for each new flag.
+- Done when: tests pass.
+
+---
+
+## DY1.9 - Fake target for tests (worker C, after DY1.3)
+
+1. `dynamic/fake_target.py`: a target whose `connector.run` returns recorded outputs from
+   `dynamic/tests/fixtures/<target>/<catalog_id>.out` (and `.exit`), so no test ever needs a live system.
+2. Record fixtures from one live read-only snapshot (PART 8.1) after the integrator collects it; scrub addresses,
+   hostnames and user names from the outputs before saving them as fixtures.
+3. Until real fixtures exist, write small hand-made fixtures for each catalog id.
+- Done when: every DY1 test runs against the fake target only.
+
+---
+
+# PART 8 - DYNAMIC DROP 1 RUN LOOP
+
+## 8.1 First live contact (integrator, once, read-only)
+1. Check `.env` has the variable names from `targets.yaml` (do not print values). Missing -> `REQUESTS.md`, use fake target only.
+2. For each usable target: run the identity check, then the snapshot (DY1.4). Watch the audit log: every line must be a
+   catalog command; no refusals expected.
+3. Save scrubbed fixtures for DY1.9.
+4. Read `premises/runtime_check.md` (DY1.6). Contradicted premises: list them in the status page.
+
+## 8.2 The 13 K cases
+1. `batch_full.sh` (doc 65) with the 13 K cases into a new `<OUT>`: Node 04 now answers runtime questions.
+2. `eval/summary.py` and `eval/check.py`.
+3. Must hold: K6, K10, K12 unchanged (unless a real contradiction is shown - then it is a finding, record it in
+   `DECISIONS.md` with the observation); no refused command in the audit log; no observation with scope `none` used.
+
+## 8.3 Full-run loop (same policy as doc 65 PART 9.3)
+```
+1. FULL RUN of the CVE list (snapshot reused from the store; only new questions probed)
+2. eval/summary.py + eval/check.py; read premises/runtime_check.md
+3. if no flags: go to 8.4
+4. fix ONE cause (table 8.5) -> unit tests of the changed file only -> go to 1
+```
+
+## 8.4 After a clean run (once)
+- `scripts/run_tests.sh` (known failures only) and mutation testing, 30 minutes, on `decide.py` (`apply_dynamic`),
+  `dynamic/catalog.py` (`validate`), `dynamic/identity.py` (`scope_for`).
+- `work/status_dynamic_drop1.md`: counts of questions answered / not run (by reason), contradictions found, premises
+  verified/contradicted, cases changed by dynamic (`exposure_observed`, `closure_reopened`), refused commands (should be 0).
+
+## 8.5 What to fix when something is flagged
+
+| Flag | Likely cause | Fix in |
+|---|---|---|
+| refused command in audit log | code built an argv outside the catalog | the caller (DY1.4/DY1.5), never the allowlist |
+| many `not_run: identity failed` | release string or file list wrong | `identity.py` file list; `targets.yaml` |
+| many `unknown` for sshd/ss | command needs privileges the transport lacks | record as limit; do not add sudo; `REQUESTS.md` |
+| contradiction on many closures | a premise was wrong, or the sim config differs (hash should then differ) | check the file hashes; fix the premise; re-assess |
+| scope `none` used | `scope_for` or caller bug | `identity.py` / `answer.py` |
+| K case changed | `apply_dynamic` too eager | `decide.py`; revert the merge if needed |
+
+---
+
+# PART 9 - DYNAMIC DROP 2 TASKS (more answers, more correct)
+
+Start only after Dynamic Drop 1 is clean. Branch `drop2-dyn` from `drop1-dyn`.
+
+## DY2.1 Trigger probes on simulators (show the vulnerable code really runs)
+1. **Test catalog** `dynamic/tests_catalog.yaml`: existing test cases, Yocto `-ptest` packages or normal CLI/management
+   actions that exercise an entry point (e.g. "import a config file over NETCONF"). Each entry: id, entry interface,
+   argv on the target (catalog-style, validated), expected duration. Only actions that are normal product operations;
+   no crafted attack inputs.
+2. **Watcher availability:** probe once per target whether `bpftrace`, `perf`, `gdb` or `/sys/kernel/tracing` exist
+   (read-only checks). Record in the store.
+3. **Function-hit probe:** start a watcher on the vulnerable function of the **simulator's own binary** (uprobe via
+   `bpftrace -e 'uprobe:<lib>:<function> { @[comm] = count(); }'` with a 60 s timeout), run the test action, read the
+   hit count, stop the watcher. Allowed only on `role: sim` targets.
+4. Result: `function_hit` observation with scope `sim`. A hit supports Affected (priority) and fills Step 1 evidence.
+   **No hit proves nothing.**
+5. Allowlist: add `bpftrace`/`perf`/`gdb` entries only in the exact read-only forms used here; tracing creates no files
+   outside `/tmp` on the simulator and is stopped by timeout.
+
+## DY2.2 Ask only questions that can change the answer
+For each runtime question, compute both outcomes with `apply_dynamic`; if both give the same final status, do not
+probe (record `not_run: would not change the answer`). Budget per full run: max N targeted probes (default 500).
+
+## DY2.3 Runtime evidence as one kind for narrow closures
+Allow `runtime_observation` as **one** of the two evidence kinds for a closure only when **all** hold:
+- scope `card` (lab card, same build), or scope `config_equivalent` for a configuration fact (e.g. effective sshd
+  setting with matching config hash and daemon version);
+- the fact is configuration-derived and stable (not "process currently not running");
+- the other evidence kind is static (`unit_or_config_file`, `package_lists`, ...);
+- the assessor gave high confidence and the auditor agreed.
+Example: "SSH forwarding disabled" = `unit_or_config_file` (shipped `sshd_config`) + `runtime_observation`
+(`sshd -T` on a config-equivalent sim). Process-state facts ("not running") still never close.
+
+## DY2.4 Fact store reuse and reopen
+1. Observations valid until the release changes or 7 days; reused across CVEs.
+2. When a new snapshot differs from the previous one for a fact used by a closure, re-check that closure (reopen trigger).
+
+## DY2.5 Confluence command import with the checker
+Agent reads the GSIM/WACSIM Confluence pages (read-only), converts suitable read-only commands into catalog entries via
+DY1.3 step 3, records page title + version. Anything that writes or needs a shell is parked.
+
+## DY2.6 Reports
+`finding.md` gets a "Runtime evidence" section: observations used (with scope and target), contradictions, questions
+not run with reasons. Summary counts in the status page.
+
+---
+
+# PART 10 - DYNAMIC DROP 3 TASKS (harder; only if Drop 2 numbers show the need)
+
+## DY3.1 Lab card with the same build
+If a lab card running `<PLAN>` exists: add it to `targets.yaml` (`role: lab`, `kernel: card`). Identity requires
+matching build-ids for key binaries. Then kernel facts (`/proc/modules`, `/proc/config.gz`, sysctls) get scope `card`
+and can confirm or contradict kernel closures. Read-only catalog only. No lab card -> write `REQUESTS.md` and skip.
+
+## DY3.2 Card-image emulation
+Boot the card's own image (Arm) in a system emulator in an isolated network, as a `role: sim` target with
+`kernel: card_image`. Facts from it get scope `card_image`: allowed for configuration and service facts of the card
+image, still not for hardware/driver behaviour. Only if the image boots without hardware; otherwise park.
+
+## DY3.3 Coverage-instrumented simulator build
+A simulator build of selected components with coverage enabled; run the test catalog; read which functions ran.
+Gives Step 1 evidence (scope `sim`) without tracing tools.
+
+## DY3.4 Kernel tracing on a lab card
+With DY3.1 only: function tracer / kprobes on the vulnerable kernel function while running normal test actions;
+read-only, time-limited, stopped automatically. Hit = Affected support; no hit proves nothing.
+
+## DY3.5 Proof-of-concept replay (riskiest; last)
+Only on a `role: sim` target restored from a snapshot before and after, in an isolated network, using a public
+proof-of-concept input linked from the advisory. Result counts only toward Affected (it can never close a CVE).
+Never on a lab card or anything reachable from other networks.
+
+## DY3.6 Continuous re-check
+On each new plan: new snapshot, compare with the previous one, reopen closures whose facts changed (DY2.4) - without a
+full re-assessment of unchanged cases.
+
+---
+
+# PART 11 - TROUBLESHOOTING
+
+| # | If this happens | Do this |
+|---|---|---|
+| 1 | A `.env` variable for a target is missing | skip that target ("credential not configured"); `REQUESTS.md`; never guess values |
+| 2 | SSH says the host key is unknown or changed | stop that target; `REQUESTS.md`; never disable host-key checking |
+| 3 | Login refused | stop that target; `REQUESTS.md`; do not try other users or keys |
+| 4 | A command is not installed on the target | save the observation as `unknown` with stderr; continue |
+| 5 | A command needs root and fails | `unknown`; record the limit; do not add sudo or other privilege tricks |
+| 6 | The release on the target is not `<REL>` | target unusable for this plan; all its questions `not_run: identity failed` |
+| 7 | A unit or config file hash differs | that fact gets scope `sim` only (not `config_equivalent`) |
+| 8 | Someone wants to use a sim kernel fact for the card | refuse: scope `none` (PART 4.3) |
+| 9 | `validate` refuses a command you need | do not loosen the checker; find a read-only catalog command or park it |
+| 10 | Output is huge (e.g. `/proc/<pid>/maps`) | the 2 MB limit truncates and flags it; parse what you have; mark `truncated` |
+| 11 | A probe hangs | the 20 s timeout ends it; result `unknown`; note it |
+| 12 | Two runs probe the same target | the connector lock stops the second; wait or skip |
+| 13 | A contradiction appears on K6/K10/K12 | do not hide it; check hashes and scope; if real, record in `DECISIONS.md` and re-assess the case |
+| 14 | Observations look stale | the store re-collects when the release changes or after 7 days; force by deleting that target's snapshot index |
+| 15 | A Confluence command writes something | park it; never add it to the catalog |
+| 16 | Tests need a live system | use the fake target (DY1.9); live runs only in PART 8 |
+| 17 | An audit log line contains an address or user name | fix `audit_log.py` to log the target id only; scrub the existing file |
+| 18 | Not covered here | run no command, give no closure, `PARKED.md`, continue |
+
+---
+
+# PART 12 - CHECKLISTS
+
+## 12.1 Before a dynamic task (worker)
+- [ ] Read doc 65 PART 2, 5, 6 and this doc PART 0-6.
+- [ ] Own worktree and branch; I know my owned files.
+- [ ] I will use the fake target for tests; no live commands in tests.
+
+## 12.2 Before hand-off (worker)
+- [ ] Tests first; my test files pass.
+- [ ] No shell strings; every command built with `catalog.build_argv` and checked by `validate`.
+- [ ] No addresses, user names, key paths or credentials in code, tests, fixtures or logs.
+- [ ] Hand-off note complete.
+
+## 12.3 Before the first live contact (integrator)
+- [ ] `targets.yaml` has only `sim`/`lab` roles; no production targets.
+- [ ] `.env` variable names present (values not printed).
+- [ ] Host keys known in the configured known-hosts file.
+- [ ] Catalog tests pass; refused-command test passes.
+
+## 12.4 Dynamic Drop 1 finished?
+- [ ] Snapshots collected for every usable target; identity results recorded.
+- [ ] Full run with Node 04 answering runtime questions; `check.py` clean.
+- [ ] Audit log: zero refused commands, no secrets.
+- [ ] `premises/runtime_check.md` written; contradictions handled.
+- [ ] K6, K10, K12 unchanged or the change explained by a recorded contradiction.
+- [ ] Full test command + one mutation run done.
+- [ ] `work/status_dynamic_drop1.md` written.
